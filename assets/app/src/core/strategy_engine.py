@@ -658,6 +658,79 @@ def profile_summary():
     }
 
 
+def content_diagnosis():
+    """四类内容表现对照（供大屏「内容诊断」视图，只读不写盘）。
+
+    分类维度：架构封装 / 排错复盘 / AI 工程 / 语言框架。
+    数据取自 feedback.jsonl（含 channels.推荐）与 stats_cache.json（总表阅读），
+    按标题配对；每类给篇数、阅读均值/中位数、分享率、收藏率、推荐流量占比。
+    这是「方向性诊断」不是显著性结论，样本小的类会在返回里标注。
+    """
+    import statistics as _st
+    import stats_provider as _sp
+    fb = _jsonl("feedback.jsonl")
+    by_title = {str(r.get("title") or "").strip(): r for r in fb if r.get("title")}
+    total_rows = _sp.snapshot().get("articles") or []
+
+    KINDS = ("架构封装", "排错复盘", "AI 工程", "语言框架")
+    GROUPS = {k: [] for k in KINDS}
+
+    def kind_of(title, tags):
+        s = " ".join([str(title or "")] + [str(x) for x in (tags or [])])
+        # AI 必须用词边界，否则 "ProblemDetail" 里的 "ai" 会误命中（踩过坑）。
+        if re.search(r"\bAI\b|\bAgent\b|\bRAG\b|\bLLM\b|\bPrompt\b|\bToken\b|"
+                     r"大模型|模型接入|检索增强|向量|智能|AI工程化|AI 工程化", s, re.I):
+            return "AI 工程"
+        if re.search(r"架构|封装|状态机|管道|拦截器|插件|可插拔|Starter|限流|签名|透传|网关|路由|收口|零依赖|服务发现", s, re.I):
+            return "架构封装"
+        if re.search(r"翻车|雪崩|耗尽|打满|误删|故障|复盘|错乱|踩坑|事故|积压|失效|漏检|卡死", s):
+            return "排错复盘"
+        return "语言框架"
+
+    idx_rows = paths.read_json(paths.index(), default=[])
+    tags_of = {str(a.get("title") or "").strip(): a.get("tags") for a in (idx_rows or []) if isinstance(a, dict)}
+
+    for a in total_rows:
+        title = str(a.get("title") or "").strip()
+        if not title or title not in tags_of:
+            # 排除运营公告等非文章条目（如「WorkBuddy 内容运营台」），它们没有 tags，不属于任何内容类型。
+            continue
+        read = _pnum(a.get("read")) or 0
+        f = by_title.get(title) or {}
+        ch = f.get("channels") or {}
+        rec = _pnum(ch.get("推荐")) or 0
+        k = kind_of(title, tags_of.get(title))
+        GROUPS[k].append({
+            "title": title, "read": read,
+            "share": _pnum(a.get("share")) or 0,
+            "fav": _pnum(a.get("fav")) or 0,
+            "recommend": rec,
+            "completeRate": _pnum(f.get("completeRate")),
+        })
+
+    out = []
+    for k in KINDS:
+        rows = GROUPS[k]
+        reads = [r["read"] for r in rows]
+        total_read = sum(reads) or 1
+        total_rec = sum(r["recommend"] for r in rows)
+        total_share = sum(r["share"] for r in rows)
+        total_fav = sum(r["fav"] for r in rows)
+        out.append({
+            "kind": k, "n": len(rows),
+            "readAvg": round(_st.mean(reads), 1) if reads else 0,
+            "readMedian": _st.median(reads) if reads else 0,
+            "readMax": max(reads) if reads else 0,
+            "recommendPct": round(total_rec / total_read * 100, 1),
+            "sharePct": round(total_share / total_read * 100, 1),
+            "favPct": round(total_fav / total_read * 100, 1),
+            "top": sorted(rows, key=lambda x: -x["read"])[:5],
+            "lowConfidence": len(rows) < 5,
+        })
+    return {"groups": out, "total": sum(len(g) for g in GROUPS.values()),
+            "note": "推荐占比来自单篇数据明细，分享/收藏取自公众号总表；样本小的类只作方向性参考。"}
+
+
 _DETAIL_META_KEYS = ("detailFrom", "detailFetchedAt")
 
 
@@ -1392,10 +1465,23 @@ PRIOR_CONSTRAINTS = [
     "冷启动基线：正文至少 1 段完整可运行代码 + 1 处设计取舍，结尾给可复用结论或开放问题。",
 ]
 
+# 垂直主线硬约束（不随数据波动，每轮必带）：账号只做「后端工程化 · 可复用架构方案」，
+# 支柱轮转只在这条主线内做；配比 60% 架构封装 / 20% AI 工程化 / 20% 排错或语言特性。
+# 素材三档：现成项目 / 为文章现写的最小 demo / 框架源码复刻，不要求每篇搭项目。
+MAINLINE_CONSTRAINTS = [
+    "垂直主线（硬约束）：本账号只写「后端工程化 · 可复用的架构方案」，读者记住的是「看完能抄走一套生产级封装」；禁止跨 7 个方向跳跃选题。",
+    "配比（硬约束）：每 5 篇约 3 篇架构封装（A）/ 1 篇 AI 工程化（B）/ 1 篇排错或语言特性（C+D）；支柱轮转只在这条主线内进行，不得连续三篇同支柱。",
+    "素材三档（任选其一即可）：① 现成自有项目真实模块；② 为选题现写的最小可运行 demo（100-300 行、跑通并给实测输出）；③ 框架源码复刻（读官方源码做最小可用版本）。不要求每篇搭一个项目。",
+    "标题（硬约束）：用「具体技术对象 + 可交付动作/产物」；禁止生僻产品名打头（Tenacity/LiteLLM/vLLM 等只进副标题）、纯问句悬念、「99% 的人不知道」式夸张、「5 招/6 个动作」堆砌。",
+    "AI 选题必须写成方案形态：讲「我在项目里怎么封装 LLM 网关/熔断/路由」，不写工具介绍或概念科普；AI 只占 20%。",
+]
+
 
 def _constraints(own, ext, n, confidence, samples):
-    out = ["本轮选题/标题/开头优先复用下列高权重句式；禁止连续两篇使用同一 titlePattern；"
-           "自有样本权重优先于外部信号（外部仅作备选）。"]
+    # 垂直主线是硬约束，每轮必带、不随样本波动；排在统计推断之前。
+    out = list(MAINLINE_CONSTRAINTS)
+    out.append("本轮选题/标题/开头优先复用下列高权重句式；禁止连续两篇使用同一 titlePattern；"
+               "自有样本权重优先于外部信号（外部仅作备选）。")
     # 收缩后各维度得分往往只差零点几，不足以断言某句式更好。领先不足 0.3 时
     # 不下「优先用 X」的硬指令，避免 AI 把一篇爆款当规律，反而把写法带窄。
     if own.get("titlePattern"):
@@ -1406,16 +1492,16 @@ def _constraints(own, ext, n, confidence, samples):
             out.append(f"标题优先用「{k}」句式（自有样本 n={n}，收缩后得分 {v}，领先次优 {lead:.2f}）。")
         else:
             out.append(f"各标题句式收缩后得分接近（{items[-1][1]}~{v}，n={n}），差异不足以推断优劣；"
-                       "本轮按支柱轮转选题，禁止连续两篇同句式。")
+                       "本轮按主线内支柱配比选题，禁止连续两篇同句式。")
     if own.get("pillar"):
         items = list(own["pillar"].items())
         k, v = items[0]
         lead = v - (items[1][1] if len(items) > 1 else v)
         if lead >= 0.3:
             out.append(f"同等条件下优先选支柱 {k}（表现得分 {v}，领先次优 {lead:.2f}）；"
-                       "仍须遵守四大支柱轮转，不得连续三篇同支柱。")
+                       "仍须遵守主线内 60/20/20 配比轮转，不得连续三篇同支柱。")
         else:
-            out.append("各支柱表现差异不显著，严格按四大支柱轮转，不因单篇爆款偏向某一支柱。")
+            out.append("各支柱表现差异不显著，严格按主线内 60/20/20 配比轮转，不因单篇爆款偏向某一支柱。")
     if own.get("hookType") and len(own["hookType"]) > 1:
         vals = list(own["hookType"].values())
         if vals[0] - vals[-1] >= 0.5:

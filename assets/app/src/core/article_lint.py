@@ -49,6 +49,27 @@ GROUP_RE = re.compile(r"^\d{4}-\d{2}(-\d{2})?/")
 PRE_RE = re.compile(r"<pre([^>]*)>([\s\S]*?)</pre>", re.I)
 CODE_RE = re.compile(r"<code([^>]*)>([\s\S]*?)</code>", re.I)
 
+# --- 标题闸门：有吸引力但不标题党 ---
+# 生僻产品名打头（读者不认识就不会点）：这些词只应出现在副标题/正文。
+OBSCURE_LEAD = re.compile(
+    r"^(Tenacity|LiteLLM|vLLM|LangChain|LlamaIndex|Promptfoo|Milvus|Qdrant|"
+    r"ClickHouse|Flink|Nacos|Sentinel|Seata|XXL-JOB|HikariCP|Caffeine|Resilience4j)\b", re.I)
+# 夸张词 / 悬念体：一律 error。
+HYPE_TITLE = re.compile(r"99%|100%|震惊|必看|全网|深度好文|不看后悔|一文搞懂|一文读懂|"
+                        r"深入浅出|重磅|炸裂|颠覆|绝了|血泪|万字长文|建议收藏")
+# 纯问句悬念：整条标题只有问号、没有可交付的技术对象 -> error。
+PURE_QUESTION = re.compile(r"^(？|\?)|[？?]$")
+# 数字清单堆砌：自有样本未验证优于其他句式，>=2 处视为凑数标题（硬拦）；单个正常。
+STACKED_LIST = re.compile(r"\d+\s*(招|步|个|招儿|式|层|道|把|件|种)")
+# 读者认识的技术对象白名单：出现在标题里说明有明确锚点，可用于给「吸引力」正向提示。
+KNOWN_OBJECTS = ("Spring", "Java", "MySQL", "Redis", "Kafka", "Docker", "Kubernetes",
+                 "Nginx", "Python", "Go", "Rust", "TypeScript", "Vue", "React",
+                 "MyBatis", "JVM", "HTTP", "TCP", "SQL", "API", "Git", "Linux",
+                 "mDNS", "DNS", "零依赖", "Spring Boot", "Markdown",
+                 "网关", "状态机", "拦截器", "插件", "异常", "缓存", "锁", "事务",
+                 "限流", "熔断", "重试", "幂等", "链路", "线程", "连接池", "超时",
+                 "应答", "服务发现", "导入", "导出", "配置", "部署", "监控")
+
 
 def _text_of(fragment):
     t = re.sub(r"<[^>]+>", "", fragment)
@@ -86,6 +107,29 @@ def lint_article(art, index=None, strict=True):
         err(f"简介 {len(summary)} 字，超过 120 字上限")
     checks["title"] = len(title)
     checks["summary"] = len(summary)
+
+    # --- 标题闸门：有吸引力但不标题党 ---
+    title_gate = {"obscureLead": False, "hype": [], "pureQuestion": False,
+                  "stacked": 0, "hasKnownObject": False}
+    if title:
+        if OBSCURE_LEAD.search(title):
+            title_gate["obscureLead"] = True
+            err("标题以生僻产品名打头（读者不认识就不会点）：把产品名移到副标题，标题改用通用技术对象")
+        hype = HYPE_TITLE.findall(title)
+        if hype:
+            title_gate["hype"] = hype
+            err("标题含夸张/悬念词：" + "、".join(sorted(set(hype))) + "（标题党，必须改）")
+        if PURE_QUESTION.search(title):
+            title_gate["pureQuestion"] = True
+            err("标题是纯问句悬念：改成「具体技术对象 + 可交付动作/产物」")
+        stacked = STACKED_LIST.findall(title)
+        title_gate["stacked"] = len(stacked)
+        if len(stacked) >= 2:
+            err(f"标题堆砌 {len(stacked)} 处数字清单（{''.join(stacked)}）：自有样本未验证此类更优，收敛为单一产物")
+        title_gate["hasKnownObject"] = any(k.lower() in title.lower() for k in KNOWN_OBJECTS)
+        if not title_gate["hasKnownObject"]:
+            warn("标题缺少读者熟悉的技术对象锚点（如 Spring/MySQL/网关/状态机），点击吸引力可能不足")
+    checks["titleGate"] = title_gate
 
     # --- 路径与归档 ---
     html_path = None

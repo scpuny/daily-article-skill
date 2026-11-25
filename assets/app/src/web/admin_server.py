@@ -331,6 +331,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 import strategy_engine as _se
                 snap["profile"] = _se.profile_summary()
+                snap["contentDiagnosis"] = _se.content_diagnosis()
             except Exception:
                 snap["profile"] = None
             self._send(200, snap)

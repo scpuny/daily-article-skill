@@ -609,6 +609,7 @@
       <button class="vtab" id="tabStrategy" onclick="setView('strategy')">写作策略</button>
       <button class="vtab" id="tabEvolve" onclick="setView('evolve')">策略演进</button>
       <button class="vtab" id="tabAttr" onclick="setView('attr')">归因矩阵</button>
+      <button class="vtab" id="tabContent" onclick="setView('content')">内容诊断</button>
     </div>
     <div class="src" id="srcLine">数据源加载中…</div>
     <div class="tacts">
@@ -986,7 +987,7 @@ async function loadAll(){try{
   articles=arts; series=ser||{}; stats=st||{};
   await loadStrategy();
   const v=new URLSearchParams(location.search).get("view");
-  const tabs={local:"tabLocal",reach:"tabReach",strategy:"tabStrategy",evolve:"tabEvolve",attr:"tabAttr"};
+  const tabs={local:"tabLocal",reach:"tabReach",strategy:"tabStrategy",evolve:"tabEvolve",attr:"tabAttr",content:"tabContent"};
   if(tabs[v]){view=v;Object.values(tabs).forEach(id=>$(id).classList.remove("on"));$(tabs[v]).classList.add("on");}
   renderAll();
   $("matrixMeta").textContent=`共 ${articles.length} 篇 · 已建草稿 ${articles.filter(a=>a.published).length} · 待建草稿 ${articles.filter(a=>!a.published).length}`;
@@ -996,7 +997,7 @@ function renderAll(){renderSource();renderKPIs();renderMid();renderRail();}
 
 function setView(v){
   view=v;
-  const tabs={local:"tabLocal",reach:"tabReach",strategy:"tabStrategy",evolve:"tabEvolve",attr:"tabAttr"};
+  const tabs={local:"tabLocal",reach:"tabReach",strategy:"tabStrategy",evolve:"tabEvolve",attr:"tabAttr",content:"tabContent"};
   Object.entries(tabs).forEach(([k,id])=>$(id).classList.toggle("on",k===v));
   renderKPIs();renderMid();
 }
@@ -1985,6 +1986,53 @@ function wallSpec(v){
   const srcRing=()=>gRing([{label:"真实实验",value:real,color:"#27e0a0"},
     {label:"历史回填",value:samples.length-real,color:"#8fa8c8"}],{center:fmt(samples.length),sub:"样本"});
 
+  if(v==="content"){
+    const CD=S.contentDiagnosis||{},gs=CD.groups||[],
+          byKind=k=>gs.find(g=>g.kind===k)||{kind:k,n:0,readAvg:0,readMedian:0,recommendPct:0,sharePct:0,favPct:0,top:[]};
+      const arch=byKind("架构封装",gs),fix=byKind("排错复盘"),ai=byKind("AI 工程"),lang=byKind("语言框架",gs);
+      const kinds=[arch,fix,ai,lang];
+      const KC=["#3ec6ff","#ffb547","#9a7bff","#4fd6a0"];
+      const readBars=()=>gBars(kinds.map((g,i)=>({label:g.kind,value:g.readAvg,color:KC[i],
+        tip:`${g.kind} · ${g.n} 篇 · 中位 ${g.readMedian}`})),{vals:true,showPeak:false,fmtV:k=>fmt(k)});
+      const medBars=()=>gBars(kinds.map((g,i)=>({label:g.kind,value:g.readMedian,color:KC[i],
+        tip:`${g.kind} · 中位阅读 ${g.readMedian}`})),{vals:true,showPeak:false,fmtV:k=>fmt(k)});
+      const recBars=()=>gBars(kinds.map((g,i)=>({label:g.kind,value:g.recommendPct,color:KC[i],
+        tip:`${g.kind} · 推荐流量占阅读 ${g.recommendPct}%`})),{vals:true,showPeak:false,max:100,fmtY:k=>Math.round(k)+"%",fmtV:k=>Math.round(k)+"%"});
+      const stickyBars=()=>gBars(kinds.flatMap((g,i)=>[
+        {label:g.kind+"·分享",value:g.sharePct,color:KC[i],tip:`${g.kind} 分享率 ${g.sharePct}%`},
+        {label:g.kind+"·收藏",value:g.favPct,color:KC[i],tip:`${g.kind} 收藏率 ${g.favPct}%`}]),
+        {vals:true,showPeak:false,max:20,fmtY:k=>Math.round(k)+"%",fmtV:k=>Math.round(k)+"%"});
+      const nBars=()=>gBars(kinds.map((g,i)=>({label:g.kind,value:g.n,color:KC[i],tip:`${g.kind} · ${g.n} 篇已配对`})),
+        {vals:true,showPeak:false,fmtV:k=>fmt(k)+" 篇"});
+      const topRows=()=>gHBars([arch,fix,ai,lang].flatMap(g=>(g.top||[]).slice(0,2).map(x=>({
+        label:g.kind+" · "+gClip(x.title,8),value:x.read,color:KC[kinds.indexOf(g)]}))),{clip:15});
+      const ratioRing=()=>gRing([
+        {label:"架构封装 60%",value:3,color:KC[0]},{label:"AI 工程 20%",value:1,color:KC[2]},
+        {label:"排错/语言 20%",value:1,color:KC[3]}],{sub:"每 5 篇"});
+      const rulesCard=()=>wSVG(`<g>
+        <text x="10" y="22" fill="#46e6ff" font-size="10.5" font-weight="700">素材三档（任选其一）</text>
+        <text x="10" y="42" fill="#cfe9ff" font-size="9.5">A 现成项目 · B 现写最小 demo · C 源码复刻</text>
+        <text x="10" y="64" fill="#46e6ff" font-size="10.5" font-weight="700">标题公式：技术对象 + 可交付产物</text>
+        <text x="10" y="84" fill="#8fa8c8" font-size="9.5">✓ Vue3 组合式函数：把请求层封装成状态机</text>
+        <text x="10" y="102" fill="#8fa8c8" font-size="9.5">✓ 零依赖 mDNS：架构设计与取舍</text>
+        <text x="10" y="124" fill="#ff9a8a" font-size="9.5">✗ 生僻产品名打头 / 纯问句悬念</text>
+        <text x="10" y="141" fill="#ff9a8a" font-size="9.5">✗ 夸张词 / 5 招 6 步堆砌</text></g>`);
+      return {title:"内容诊断 · 选题与标题决策",
+        sub:`${CD.total||0} 篇已配对文章 · 四类内容表现由真实台账现算，非显著性结论`,
+        kv:[["架构封装",`${arch.n} 篇`],["AI 工程",`${ai.n} 篇`],["排错",`${fix.n} 篇`],
+          ["语言框架",`${lang.n} 篇`],["总阅读",fmt(R.read||0)]],
+        cards:[
+          C("01","阅读均值对比",`架构 ${fmt(arch.readAvg)}`,readBars(),"均阅读 · 样本小的类被极值拉偏，看中位数更稳"),
+          C("02","阅读中位数",`架构 ${fmt(arch.readMedian)}`,medBars(),"中位数抗极值 · 更接近典型表现"),
+          C("03","推荐流量占比",`架构 ${arch.recommendPct}%`,recBars(),"推荐阅读/总阅读 · 爆款主要靠推荐放量"),
+          C("04","分享率 × 收藏率","黏性",stickyBars(),"分享看传播、收藏看复用 · AI 篇分享率不低"),
+          C("05","已配对篇数",`${CD.total||0} 篇`,nBars(),"当前样本分布 · 排错与语言类偏少"),
+          C("06","TOP 文章",`${fmt(Math.max(0,...gs.map(g=>g.readMax||0)))} 阅读`,topRows(),"每类前 2 篇 · 悬停看标题"),
+          C("07","目标配比",`60/20/20`,ratioRing(),"主线内轮转 · 支柱 A/B/(C+D) 的目标分布"),
+          C("08","选题与标题规则",`可抄走`,rulesCard(),"素材三档任选一 · 标题有吸引力但不标题党"),
+        ]};
+  }
+
   if(v==="reach"){
     const read=dd.map(d=>Number(d.read)||0),
           inter=dd.map(d=>(Number(d.share)||0)+(Number(d.fav)||0)+(Number(d.like)||0)),
@@ -2103,6 +2151,8 @@ function wallSpec(v){
         {xLabel:"阅读",yLabel:"黏性得分"}),"每点=一篇文章 · 金线为线性拟合"),
       C("08","样本来源",`${fmt(real)} 篇真实`,srcRing(),"回填样本只支撑观测，不计入显著性结论"),
       hCard]};
+
+
 }
 
 function renderWall(){
