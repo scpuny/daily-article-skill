@@ -5,7 +5,7 @@
 
 ## 启动与路由
 
-- 入口 `src/app.py`：`--mode web` 起 HTTP 服务（默认 `127.0.0.1:8731`）；`--mode mcp` 起 stdio MCP。
+- 入口 `src/app.py`：`--mode web` 起 HTTP 服务（默认 `127.0.0.1:8731`）；`--mode mcp` 起 stdio MCP（客户端拉起）；`--mode mcp-http` 起 Streamable HTTP 常驻 MCP（默认 `0.0.0.0:8732/mcp`，多会话共用一份 data/state，工具调用全局串行）。可选 `--token` / `YIZHIMA_MCP_TOKEN` 启用 Bearer 鉴权；HTTP GET `/health` 用于探活。
 - `src/paths.py`：可移植路径层，定位 `data/`（配置/文章/主题）与 `state/`（运行态/登录态/缓存）。
 - `src/web/admin_server.py`：`ThreadingHTTPServer`，所有 `/api/*` 在此分发（`do_GET` / `do_POST`）。
 

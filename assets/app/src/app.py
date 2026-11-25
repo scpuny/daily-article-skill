@@ -4,6 +4,7 @@
 
     python3 src/app.py --mode web    [--port 8731] [--host 127.0.0.1]
     python3 src/app.py --mode mcp    [--home articles]     # stdio，由 MCP 客户端拉起
+    python3 src/app.py --mode mcp-http [--home articles] [--port 8732]  # Streamable HTTP 常驻
     python3 src/app.py --mode cli lint --check-latest
     python3 src/app.py --mode cli publish --html ... --title "..."
     python3 src/app.py --mode cli gallery
@@ -21,8 +22,9 @@ xlrd / requests 的 venv python3。PY 变量必须与命令在同一个 shell �
      __main__ 逻辑完全保留，旧路径命令仍然有效（CLI 回退链路零风险）。
   2. --mode mcp 时本文件绝不向 stdout 写任何东西，stdin/stdout 是 MCP 协议
      通道，只有目标脚本能写协议消息；所有诊断信息一律走 stderr。
-  3. MCP 必须由客户端直接拉起，不提供 --mode all：stdio 经父进程代理会
-     破坏协议，且会把管理台的生命周期绑到客户端会话上。
+  3. --mode mcp（stdio）必须由客户端直接拉起，不提供 --mode all：stdio 经
+     父进程代理会破坏协议，且会把管理台生命周期绑到客户端会话上。
+     --mode mcp-http 是常驻服务，多会话共用一份 data/state，需独立托管。
 
 全局参数必须写在最前面；遇到第一个非全局参数，其后全部原样透传给目标脚本。
 """
@@ -57,9 +59,10 @@ ENV = {
 
 HELP = """内容运营台 · 统一入口
 
-  --mode web      文章管理台 HTTP 服务（默认）
-  --mode mcp      MCP stdio 服务，由 WorkBuddy 连接器拉起
-  --mode cli     透传执行 core 脚本
+  --mode web       文章管理台 HTTP 服务（默认）
+  --mode mcp       MCP stdio 服务，由 WorkBuddy 连接器拉起
+  --mode mcp-http  MCP Streamable HTTP 常驻服务（多会话共用，默认 8732）
+  --mode cli      透传执行 core 脚本
 
 全局参数（须写在最前）：--home / --data-dir / --state-dir / --host / --port
 
@@ -69,6 +72,7 @@ CLI 子命令：lint, publish, gallery, archive, runs, reconcile
 示例（推荐写全解释器路径，不要依赖上一条命令里定义的变量）：
   /path/to/venv/bin/python3 src/app.py --mode web --port 8731
   /path/to/venv/bin/python3 src/app.py --mode mcp --home articles
+  /path/to/venv/bin/python3 src/app.py --mode mcp-http --home articles --port 8732
   /path/to/venv/bin/python3 src/app.py --mode cli lint --check-latest
   /path/to/venv/bin/python3 src/app.py --mode cli gallery
 
@@ -126,13 +130,17 @@ def main():
     import paths
     paths.bootstrap()
 
-    if mode == "mcp":
+    if mode in ("mcp", "mcp-http"):
         # stdout 保持纯净：本分支不 print 任何东西
         passthru = []
         for flag, key in (("--home", "home"), ("--data-dir", "data_dir"),
                           ("--state-dir", "state_dir")):
             if opts.get(key):
                 passthru += [flag, opts[key]]
+        if mode == "mcp-http":
+            passthru += ["--transport", "http",
+                         "--host", str(opts.get("host") or "127.0.0.1"),
+                         "--port", str(opts.get("port") or 8732)]
         passthru += rest
         execute(os.path.join(paths.mcp_dir(), "server.py"), passthru)
 

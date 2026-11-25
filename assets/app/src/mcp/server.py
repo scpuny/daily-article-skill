@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""内容运营台 · MCP 服务（stdio JSON-RPC，仅 Python 标准库，零第三方依赖）。
+"""内容运营台 · MCP 服务（stdio / Streamable HTTP 双传输，仅 Python 标准库，零第三方依赖）。
 
 承载确定性本地能力：数据读写、写作策略计算、主题、质量闸门、渲染、发布、统计、台账、对账。
 **不放写作 / 联网搜索 / 画图** —— 那些由 Agent 自带能力完成，避免依赖按量付费模型 API。
 
-协议：MCP 2024-11-05，newline-delimited JSON-RPC 2.0（兼容 Content-Length 头）。
+协议：JSON-RPC 2.0。
+  - stdio    ：MCP 2024-11-05，newline-delimited（兼容 Content-Length 头）
+  - http     ：MCP Streamable HTTP（2025-03-26），POST /mcp 返回 application/json；
+               GET /mcp 为可选 SSE 通知流；DELETE /mcp 关闭会话。
+两种传输共用同一个 dispatch 与工具实现。HTTP 模式用全局串行锁保护文件读写，
+多个 WorkBuddy 会话共用同一份 data/state，避免并发写 JSON 丢数据。
 stdout 只输出协议消息；所有日志 / core 模块的 print 一律重定向到 stderr。
 
 启动：
-  PY articles/src/mcp/server.py [--home articles] [--data-dir ...] [--state-dir ...]
-注册到 WorkBuddy（~/.workbuddy/mcp.json，需用户在连接器面板点「信任」后生效）：
-  {"mcpServers":{"yizhima":{"command":"<PY>","args":["<绝对路径>/articles/src/mcp/server.py","--home","<绝对路径>/articles"]}}}
+  PY articles/src/mcp/server.py --home articles                        # stdio
+  PY articles/src/mcp/server.py --home articles --transport http --port 8732
+注册到 WorkBuddy（~/.workbuddy/mcp.json，改完需在连接器面板重新点「信任」）：
+  stdio: {"command":"<PY>","args":["<绝对路径>/articles/src/app.py","--mode","mcp","--home","<绝对路径>/articles"]}
+  http : {"type":"http","url":"http://127.0.0.1:8732/mcp"}
 """
 import argparse
 import contextlib
@@ -19,9 +26,13 @@ import io
 import json
 import os
 import sys
+import threading
+import time
 import traceback
 import urllib.parse
+import uuid
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # --- 可移植引导：向上定位 src/ ---
 import os as _os, sys as _sys
@@ -45,7 +56,14 @@ if _CORE not in sys.path:
     sys.path.insert(0, _CORE)
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "yizhima-article", "version": "1.0.0"}
+HTTP_PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_VERSIONS = (PROTOCOL_VERSION, HTTP_PROTOCOL_VERSION, "2025-06-18")
+SERVER_INFO = {"name": "yizhima-article", "version": "2.0.0"}
+
+# HTTP 模式下所有工具调用串行执行：多会话共用一份 data/state，防止
+# index.json / writing_strategy.json 等文件被并发读写覆盖。
+_TOOL_LOCK = threading.RLock()
+_SESSIONS = set()
 
 
 def log(*a):
@@ -376,7 +394,11 @@ def dispatch(req):
                 "error": {"code": code, "message": message}}
 
     if method == "initialize":
-        return ok({"protocolVersion": PROTOCOL_VERSION,
+        # 回显客户端支持且我们也支持的版本；未知版本回落到 stdio 基线。
+        # HTTP 客户端通常请求 2025-03-26 / 2025-06-18，回显可避免版本协商失败。
+        requested = str(params.get("protocolVersion") or "")
+        version = requested if requested in SUPPORTED_VERSIONS else PROTOCOL_VERSION
+        return ok({"protocolVersion": version,
                    "capabilities": {"tools": {"listChanged": False}},
                    "serverInfo": SERVER_INFO})
     if method in ("notifications/initialized", "notifications/cancelled"):
@@ -411,11 +433,154 @@ def dispatch(req):
     return fail(-32601, f"Method not found: {method}")
 
 
+# ---------------------------------------------------------------- Streamable HTTP
+def bootstrap_runtime():
+    """两种传输共用的运行时初始化（路径 + core 模块导入）。"""
+    paths.bootstrap()
+    global publish_wechat, theme_manager, stats_provider, article_lint, run_log, draft_reconcile
+    import publish_wechat, theme_manager, stats_provider
+    import article_lint, run_log, draft_reconcile
+
+
+class _MCPHTTPHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "yizhima-mcp/2.0"
+    token = None                      # 可选 Bearer token；本机常驻默认不需要
+
+    def log_message(self, fmt, *args):
+        log("[http] " + (fmt % args))
+
+    def _auth_ok(self):
+        return not self.token or self.headers.get("Authorization") == "Bearer " + self.token
+
+    def _send_json(self, obj, status=200, session=None):
+        body = _json(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if session:
+            self.send_header("Mcp-Session-Id", session)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_empty(self, status=204, session=None):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        if session:
+            self.send_header("Mcp-Session-Id", session)
+        self.end_headers()
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path not in ("/mcp", ""):
+            self._send_json({"error": "not found"}, 404)
+            return
+        if not self._auth_ok():
+            self._send_json({"error": "unauthorized"}, 401)
+            return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 4 * 1024 * 1024:
+            self._send_json({"error": "invalid Content-Length"}, 400)
+            return
+        try:
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception as e:
+            self._send_json({"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32700, "message": f"parse error: {e}"}})
+            return
+
+        sid = self.headers.get("Mcp-Session-Id")
+        new_session = False
+        if isinstance(req, dict) and req.get("method") == "initialize":
+            sid = uuid.uuid4().hex
+            _SESSIONS.add(sid)
+            new_session = True
+        elif sid and sid not in _SESSIONS:
+            log(f"[http] unknown session {sid[:8]} (accepted for compatibility)")
+
+        batch = isinstance(req, list)
+        items = req if batch else [req]
+        out = []
+        # 全局串行：所有会话的工具调用共用同一份 data/state，杜绝并发覆盖。
+        with _TOOL_LOCK:
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        resp = dispatch(it)
+                except Exception as e:
+                    log(traceback.format_exc())
+                    resp = {"jsonrpc": "2.0", "id": it.get("id"),
+                            "error": {"code": -32603, "message": f"{type(e).__name__}: {e}"}}
+                if resp is not None:
+                    out.append(resp)
+        header_session = sid if new_session else None
+        if not out:                                  # 纯通知（initialized/cancelled）
+            self._send_empty(202, session=header_session)
+            return
+        self._send_json(out[0] if not batch else out, session=header_session)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path == "/health":
+            self._send_json({"ok": True, "service": "yizhima-mcp",
+                             "transport": "http", "sessions": len(_SESSIONS)})
+            return
+        if path not in ("/mcp", ""):
+            self._send_json({"error": "not found"}, 404)
+            return
+        if not self._auth_ok():
+            self._send_json({"error": "unauthorized"}, 401)
+            return
+        # 可选的 server→client SSE 通道；无推送内容时只发心跳保活。
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            while True:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                time.sleep(15)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def do_DELETE(self):
+        sid = self.headers.get("Mcp-Session-Id")
+        if sid:
+            _SESSIONS.discard(sid)
+        self._send_empty(204)
+
+
+def serve_http(host, port, token=None):
+    _MCPHTTPHandler.token = token or None
+    srv = ThreadingHTTPServer((host, port), _MCPHTTPHandler)
+    srv.daemon_threads = True
+    log(f"[yizhima-mcp] Streamable HTTP listening on http://{host}:{port}/mcp "
+        f"home={paths.home()} data={paths.data_dir()} state={paths.state_dir()}")
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--home", default=None, help="项目根（articles/）")
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--state-dir", default=None)
+    ap.add_argument("--transport", choices=("stdio", "http"), default="stdio")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8732)
+    ap.add_argument("--token", default=None, help="可选 Bearer token（内网暴露时用）")
     args = ap.parse_args()
     if args.home:
         os.environ["YIZHIMA_HOME"] = os.path.abspath(args.home)
@@ -424,12 +589,15 @@ def main():
     if args.state_dir:
         os.environ["YIZHIMA_STATE_DIR"] = os.path.abspath(args.state_dir)
 
-    paths.bootstrap()
-    global publish_wechat, theme_manager, stats_provider, article_lint, run_log, draft_reconcile
-    import publish_wechat, theme_manager, stats_provider
-    import article_lint, run_log, draft_reconcile
-
+    bootstrap_runtime()
     log(f"[yizhima-mcp] home={paths.home()} data={paths.data_dir()} state={paths.state_dir()}")
+
+    if args.transport == "http":
+        # token 可走环境变量，便于 docker-compose 注入而不写进命令行/版本库
+        token = args.token or os.environ.get("YIZHIMA_MCP_TOKEN") or None
+        serve_http(args.host, args.port, token)
+        return 0
+
     try:
         sys.stdin.reconfigure(encoding="utf-8")
         sys.stdout.reconfigure(encoding="utf-8")

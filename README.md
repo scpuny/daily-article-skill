@@ -228,6 +228,28 @@ SKILL.md 中的 wb_* MCP 工具若当前会话未注册，一律走其第 3 节 
 }
 ```
 
+**多会话共用一份数据**时改用 HTTP 常驻模式（MCP Streamable HTTP，全部 19 个工具走 HTTP，
+服务端全局串行锁避免并发写 JSON 丢数据）：
+
+```bash
+python3 src/app.py --mode mcp-http --home <APP_HOME> --port 8732
+# 或 Docker Compose：见源工程 deploy/ 目录（镜像 + 挂载 articles/ 到宿主机）
+```
+
+```json
+{
+  "mcpServers": {
+    "wechat-studio": {
+      "type": "http",
+      "url": "http://<主机>:8732/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+`--token` 或环境变量 `YIZHIMA_MCP_TOKEN` 启用 Bearer 鉴权；不设则无鉴权（仅限本机/可信内网）。
+
 ### B-4 步骤 4：验证它真的跑起来了
 
 1. **先手动触发一次**：对 WorkBuddy 说「现在按每日创作流程跑一次」，别等到第二天才发现配错。
@@ -384,11 +406,11 @@ SKILL.md 中的 wb_* MCP 工具若当前会话未注册，一律走其第 3 节 
 └── dist/                         # 打包产物（不入库）
 
 assets/app/
-├── src/app.py                    # 唯一入口：--mode web | mcp | cli
+├── src/app.py                    # 唯一入口：--mode web | mcp | mcp-http | cli
 ├── src/paths.py                  # 路径层（data/ 与 state/ 定位）
 ├── src/web/                      # admin_server.py + 三个页面
 ├── src/core/                     # 登录/发布/统计/策略/质检/主题/台账
-├── src/mcp/server.py             # 可选 stdio MCP
+├── src/mcp/server.py             # 可选 MCP（stdio / Streamable HTTP 双传输）
 └── data/                         # config / themes / index / secrets 模板
 ```
 
@@ -396,6 +418,7 @@ assets/app/
 ```bash
 python3 src/app.py --mode web --port 8731        # Web 控制台
 python3 src/app.py --mode mcp --home <目录>      # stdio MCP，由宿主拉起
+python3 src/app.py --mode mcp-http --port 8732   # HTTP 常驻 MCP，多会话共用
 python3 src/app.py --mode cli lint --check-latest # 透传执行 core 脚本
 ```
 账号身份（`login_appid` / `__biz`）完全由配置与数据驱动，不写死在代码里——换公众号只改 `secrets.json` + `config.json`。

@@ -100,8 +100,12 @@ logs, reports, or command output.
    calls**. Surfaced on `/` and `/manage`.
 6. **Theme customization** (`src/core/theme_manager.py`): built-in + custom themes with
    22 design tokens, editable in `/settings`.
-7. **MCP server** (`src/mcp/server.py`): optional stdlib MCP (stdio) exposing the same
-   operations to an agent.
+7. **MCP server** (`src/mcp/server.py`): optional stdlib MCP exposing the same
+   operations to an agent. Two transports share one dispatch: stdio (client-spawned)
+   and Streamable HTTP (`--mode mcp-http`, default `:8732/mcp`) for a long-running
+   service shared by multiple sessions. HTTP mode serializes tool calls under one
+   lock so concurrent sessions cannot corrupt the shared `data/` JSON files;
+   optional Bearer auth via `--token` / `YIZHIMA_MCP_TOKEN`.
 
 ## Content strategy (vertical mainline + complete solutions)
 
