@@ -21,10 +21,13 @@ stdout 只输出协议消息；所有日志 / core 模块的 print 一律重定�
   http : {"type":"http","url":"http://127.0.0.1:8732/mcp"}
 """
 import argparse
+import base64
 import contextlib
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -323,6 +326,144 @@ def t_record_signals(a):
     return strategy_engine.record_signals(a.get("items") or [])
 
 
+# ---------------------------------------------------------------- 远程写入能力
+# 下面三个工具让「全 HTTP 远程」闭环：文章归档、封面生成、资源写入都发生在
+# 服务端挂载的 articles/ 上，Agent 本机不再需要任何 py 脚本或 articles 目录。
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+_KINDS = ("分层", "漏斗", "状态机", "环形", "路径", "网格")
+
+
+def _safe_content_path(rel, suffix=None):
+    """只允许 data/content/<YYYY-MM>/ 下的文件，拒绝 ../ 穿越与绝对路径。"""
+    if not isinstance(rel, str) or not re.match(r"^\d{4}-\d{2}/(?:assets/)?[\w.\-]+$", rel):
+        return None
+    if suffix and not rel.endswith(suffix):
+        return None
+    base = os.path.abspath(paths.content_dir())
+    fp = os.path.abspath(os.path.join(base, rel))
+    if os.path.commonpath([base, fp]) != base:
+        return None
+    return fp
+
+
+def t_put_asset(a):
+    """写文中插图/资源（SVG 自动转 PNG）；默认防覆盖已有文件。"""
+    rel = str(a.get("path") or "")
+    fp = _safe_content_path(rel)
+    if not fp or "/assets/" not in rel.replace(os.sep, "/"):
+        return {"ok": False, "error": "path 必须形如 2026-11/assets/xxx.svg"}
+    if os.path.exists(fp) and not a.get("overwrite"):
+        return {"ok": False, "error": "资源已存在，默认不覆盖", "path": rel}
+    os.makedirs(os.path.dirname(fp), exist_ok=True)
+    if a.get("contentBase64"):
+        try:
+            with open(fp, "wb") as f:
+                f.write(base64.b64decode(a["contentBase64"], validate=True))
+        except Exception as e:
+            return {"ok": False, "error": f"base64 解码失败: {e}"}
+    elif a.get("content") is not None:
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(str(a["content"]))
+    else:
+        return {"ok": False, "error": "需要 content 或 contentBase64"}
+    result = {"ok": True, "path": rel, "bytes": os.path.getsize(fp)}
+    if rel.endswith(".svg"):
+        png_fp = fp[:-4] + ".png"
+        if not os.path.exists(png_fp) or a.get("overwrite"):
+            try:
+                subprocess.run(["rsvg-convert", "-w", str(a.get("width", 720)),
+                                "-h", str(a.get("height", 410)), fp, "-o", png_fp],
+                               check=True, capture_output=True, text=True)
+            except (OSError, subprocess.CalledProcessError) as e:
+                return {"ok": False, "error": f"rsvg-convert 失败: {e}", **result}
+        result["png"] = rel[:-4] + ".png"
+    return result
+
+
+def t_make_cover(a):
+    """服务端生成 SVG 技术示意图封面 + PNG（1536×1024），已有则不覆盖。"""
+    title, slug = str(a.get("title") or ""), str(a.get("slug") or "")
+    if not title or not _SLUG_RE.match(slug):
+        return {"ok": False, "error": "需要 title 与合法 slug（字母数字/_-）"}
+    kind = a.get("kind") or "分层"
+    if kind not in _KINDS:
+        return {"ok": False, "error": f"kind 必须是 {', '.join(_KINDS)}"}
+    month = str(a.get("month") or datetime.now().strftime("%Y-%m"))
+    if not _MONTH_RE.match(month):
+        return {"ok": False, "error": "month 必须形如 2026-11"}
+    script = os.path.join(paths.home(), "scripts", "make_cover.py")
+    if not os.path.isfile(script):
+        return {"ok": False, "error": f"服务端缺少 {script}（请同步 scripts/ 目录）"}
+    out = os.path.join(paths.content_dir(), month, "assets")
+    cmd = ["python3", script, "--title", title, "--slug", slug,
+           "--kind", kind, "--out", out]
+    if a.get("theme"):
+        cmd += ["--theme", str(a["theme"])]
+    if a.get("subtitle"):
+        cmd += ["--subtitle", str(a["subtitle"])]
+    if a.get("dryRun"):
+        cmd += ["--dry-run"]
+    p = None
+    try:
+        p = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60)
+        payload = json.loads(p.stdout.strip().splitlines()[-1])
+    except Exception as e:
+        return {"ok": False, "error": f"封面生成失败: {e}",
+                "stderr": p.stderr[-500:] if p is not None else ""}
+    if payload.get("png"):
+        payload["pngRel"] = f"{month}/assets/{slug}-cover.png"
+    if payload.get("svg"):
+        payload["svgRel"] = f"{month}/assets/{slug}-cover.svg"
+    return payload
+
+
+def t_archive_article(a):
+    """把 html/md 正文写入服务端并登记 index.json（新记录插到最前，id=0）。"""
+    date = str(a.get("date") or "")
+    slug = str(a.get("slug") or "")
+    if not _DATE_RE.match(date) or not _SLUG_RE.match(slug):
+        return {"ok": False, "error": "需要 date=YYYY-MM-DD 与合法 slug"}
+    stem, group = f"{date}-{slug}", date[:7]
+    html_rel, md_rel = f"{group}/{stem}.html", f"{group}/{stem}.md"
+    texts = {}
+    if a.get("htmlText"):
+        texts[html_rel] = str(a["htmlText"])
+    if a.get("mdText"):
+        texts[md_rel] = str(a["mdText"])
+    if not texts:
+        return {"ok": False, "error": "需要 htmlText（可选 mdText）"}
+    target = os.path.abspath(paths.content_dir())
+    for rel in texts:
+        fp = _safe_content_path(rel)
+        if not fp or os.path.commonpath([target, fp]) != target:
+            return {"ok": False, "error": f"非法路径: {rel}"}
+        if os.path.exists(fp) and not a.get("overwrite"):
+            return {"ok": False, "error": f"文件已存在，默认不覆盖: {rel}"}
+    cover = a.get("cover")
+    if cover and not _safe_content_path(str(cover)):
+        return {"ok": False, "error": "cover 路径必须形如 2026-11/assets/xxx-cover.png"}
+    for rel, text in texts.items():
+        fp = os.path.join(target, rel)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(text)
+    rec = {"date": date, "title": str(a.get("title") or ""),
+           "subtitle": str(a.get("subtitle") or ""),
+           "summary": str(a.get("summary") or ""), "tags": a.get("tags") or [],
+           "html": html_rel, "md": md_rel if md_rel in texts else None,
+           "cover": str(cover) if cover else None,
+           "publish": None, "quality": None}
+    idx = paths.read_json(paths.index(), [])
+    idx.insert(0, rec)
+    paths.write_json(paths.index(), idx)
+    return {"ok": True, "articleId": 0, "article": rec,
+            "paths": {"html": os.path.join(target, html_rel),
+                      "md": os.path.join(target, md_rel) if md_rel in texts else None},
+            "note": "已写入远程服务端；本机无需任何 articles/ 文件"}
+
+
 HANDLERS = {
     "wb_get_config": t_get_config,
     "wb_list_articles": t_list_articles,
@@ -343,6 +484,9 @@ HANDLERS = {
     "wb_ingest_feedback": t_ingest_feedback,
     "wb_record_features": t_record_features,
     "wb_record_signals": t_record_signals,
+    "wb_put_asset": t_put_asset,
+    "wb_make_cover": t_make_cover,
+    "wb_archive_article": t_archive_article,
 }
 
 
@@ -377,6 +521,9 @@ TOOLS = [
     {"name": "wb_ingest_feedback", "description": "只扫描下载目录里新增的公众号导出文件（带标题才收）；不覆盖 stats_cache.json", "inputSchema": _schema({"downloadDir": S})},
     {"name": "wb_record_features", "description": "写作完成后登记本轮文章特征与假设：articleId/date/title/pillar/titlePattern/hookType/wordCount/codeBlocks/strategyVersion/hypothesis", "inputSchema": _schema({"features": O})},
     {"name": "wb_record_signals", "description": "登记 WebSearch 得到的外部高互动样本 titlePattern/hookType/engagementLevel（30 天半衰，冷启动主力）", "inputSchema": _schema({"items": L})},
+    {"name": "wb_put_asset", "description": "把文中插图/资源写入服务端 data/content/<月>/assets/，SVG 自动转 PNG；默认不覆盖已有文件", "inputSchema": _schema({"path": S, "content": S, "contentBase64": S, "overwrite": B, "width": N, "height": N}, ["path"])},
+    {"name": "wb_make_cover", "description": "服务端生成 1536×1024 SVG 技术示意图封面+PNG（主题配色、无水印）；已有封面不覆盖", "inputSchema": _schema({"title": S, "slug": S, "kind": S, "month": S, "theme": S, "subtitle": S, "dryRun": B}, ["title", "slug"])},
+    {"name": "wb_archive_article", "description": "把 html/md 正文写入服务端并登记 index.json（新记录插最前）；本机无需 articles 目录", "inputSchema": _schema({"date": S, "slug": S, "title": S, "subtitle": S, "summary": S, "tags": L, "htmlText": S, "mdText": S, "cover": S, "overwrite": B}, ["date", "slug", "title", "htmlText"])},
 ]
 
 

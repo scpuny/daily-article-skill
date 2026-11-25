@@ -1,6 +1,6 @@
 ---
 name: wechat-article-studio
-description: "This skill bundles a self-hosted WeChat Official Account content operations console. Use it when a user wants to set up, run, or operate a local tool for managing WeChat articles, including article preview, one-click draft publishing, QR-code login, MP backend data import, a writing-strategy feedback loop, and theme customization, or when packaging or deploying such a tool. The full application ships under assets/app and runs on Python 3.10 plus standard library only with no third-party dependencies."
+description: "Operate a WeChat Official Account content pipeline through a remote HTTP MCP service (Web console on :8731, MCP on :8732/mcp, Docker Compose). Use it for writing-strategy feedback, article preview, archive/cover generation, quality gates, draft publishing, stats and run logs. The agent needs no local Python scripts or app checkout: every deterministic operation goes through HTTP MCP; failures must be logged and reported, never silently replaced by local CLI fallbacks."
 agent_created: true
 ---
 
@@ -8,47 +8,47 @@ agent_created: true
 
 ## Overview
 
-A **local-first** web console for operating a WeChat Official Account content pipeline.
-It is built around three pages (`/`, `/manage`, `/settings`) plus a backend that talks to
-the WeChat MP backend (mp.weixin.qq.com) through the operator's own browser session.
+A **remote-HTTP-first** console for operating a WeChat Official Account content pipeline.
+The application runs as a Docker Compose service on a host (default: management UI on
+`:8731`, MCP Streamable HTTP on `:8732/mcp`, sharing one mounted `articles/` volume).
+The agent's machine needs **no Python, no app checkout, no local scripts**: every
+deterministic operation is an HTTP MCP tool call (`wb_*`).
 
-The skill packages the entire application under `assets/app/`. On install, copy that
-folder to a working directory, drop in credentials, and run it. **No credentials or real
-account data are bundled** — `secrets.json`, `state/`, and all runtime caches are excluded
-and gitignored by design.
+The skill still packages the full sanitized application under `assets/app/` for
+self-hosting/redeployment. **No credentials or real account data are bundled** —
+`secrets.json`, `state/`, and runtime caches are excluded and gitignored.
 
 ## When to use
 
-- Set up or run a self-hosted WeChat article management / publishing console.
-- Explain how the QR-code login, IP-whitelist display, data import, or strategy loop works.
-- Package, redeploy, or hand off this tool to another operator.
-- Troubleshoot the local server (`python3 src/app.py --mode web --port 8731`).
+- Operate the already-deployed remote service (write strategy → archive → lint → draft → ledger).
+- Set up / redeploy the self-hosted service with Docker Compose (Web :8731 + MCP :8732).
+- Explain QR login, egress-IP whitelist, data import, chart wall, or the strategy loop.
+- Diagnose remote failures using the health endpoints and the run ledger.
 
 ## Quick start (for the agent)
 
-1. Copy the bundle to a clean working dir:
-   `cp -R assets/app ~/wechat-studio && cd ~/wechat-studio`
-2. Create `data/secrets.json` from the template:
-   `cp data/secrets.json.example data/secrets.json`, then fill `appId` / `appSecret`
-   from the MP admin console (设置 → 公众号开发 → 基本配置).
-3. Launch (the server disables proxies so local + MP calls work):
-   `env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY python3 src/app.py --mode web --port 8731`
-4. Open `http://127.0.0.1:8731/manage`. Bind login via **扫码登录** in the login modal,
-   import `total_*.xls` from the MP backend to populate metrics, then publish drafts.
+1. Confirm the `yizhima` HTTP MCP connector is registered in `~/.workbuddy/mcp.json`
+   (`type: http`, URL `http://<host>:8732/mcp`, Bearer token in `headers`).
+2. Probe both services before any write: `GET /health` on the MCP port and
+   `GET /manage` on the Web port. If either fails, follow the **Failure policy** below.
+3. Daily flow (`wb_*` tools only): `wb_get_strategy` → `wb_get_config` / `wb_get_theme`
+   → write + `wb_make_cover` / `wb_put_asset` → `wb_archive_article` + `wb_build_gallery`
+   → `wb_lint_article` → `wb_publish_article` → `wb_record_features` + `wb_write_run`.
+4. Open `http://<host>:8731/manage` for QR login, data import, or manual draft publishing.
 
-The server binds `127.0.0.1` only — it is not exposed to the network.
+**Never** fall back to a local `python3 src/app.py ...` command when a tool fails —
+there is no local data copy and no CLI parity guarantee.
 
 ## Operator guide (when the user asks "how do I use this")
 
 **Two modes — the scheduled one is OPTIONAL.** Walk the user through `README.md`
 chapters 1 → 2 → 3 (manual) or 4 (scheduled); do not start with architecture.
 
-- **Manual (default)**: the bundle is a local console, **not a background service**.
-  Installing this skill creates no buttons and runs nothing automatically. Start the web
-  server (Quick start step 3), then on `/manage`: select an article → preview →
-  「一键发布到公众号」 (creates a **draft only**, never a mass-send; originality flag must
-  be ticked manually in the MP backend). The user writes the article, or asks the agent
-  to write one on demand — that is a one-off run, not a scheduled task.
+- **Manual (default)**: the console is a **remote service**, not a local process.
+  Installing this skill creates no buttons and runs nothing locally. Open `/manage`:
+  select an article → preview → 「一键发布到公众号」 (creates a **draft only**, never a
+  mass-send; originality flag must be ticked manually in the MP backend). The user writes
+  the article, or asks the agent to write one via HTTP MCP tools on demand.
 - **Data backfill** (optional, `/manage`): **no publish-age gate** — any article with a
   known msgid can be fetched the day it is published. A `settled` flag (< 7 days) is only
   a tooltip hint that numbers may still grow; use「↻ 重拉」to refresh. The first successful
@@ -72,16 +72,16 @@ chapters 1 → 2 → 3 (manual) or 4 (scheduled); do not start with architecture
   `references/daily-workflow.md`; copy it to
   `<APP_HOME>/.workbuddy/skills/daily-article/SKILL.md` or
   `~/.workbuddy/skills/daily-article/SKILL.md` **before** creating the automation.
-  It needs the machine awake and WorkBuddy running at that time. Optional stdio MCP
-  (`src/app.py --mode mcp`) is convenient but not required — the template has full CLI
-  fallbacks. `autoPublish=false` → only generate the article, operator publishes manually.
-  Pausing the automation returns to manual mode with no data loss; both share `data/`.
+  It needs the machine awake and WorkBuddy running at that time. The template uses
+  **HTTP MCP tools only** — no local scripts, no CLI fallback. `autoPublish=false` →
+  only generate the article, operator publishes manually. Pausing the automation returns
+  to manual mode with no data loss; both share the remote `data/`.
 
-**Facts to state up front**: Python 3.10+; the base console is stdlib-only, but publishing
-a draft needs `requests` and real `.xls` import needs `xlrd`; `data/secrets.json` must be
-created from `secrets.json.example`; the draft API checks the **server's egress IP**
-(shown in the login modal), not the browser IP. Never put real credentials into articles,
-logs, reports, or command output.
+**Facts to state up front**: the service runs in Docker (Python 3.11, `requests` + `xlrd`
++ `librsvg2-bin` installed); the agent machine needs no Python at all. Server-side
+`data/secrets.json` must be created from `secrets.json.example`. The draft API checks
+the **server's egress IP** (shown in the login modal), not the browser IP. Never put
+real credentials into articles, logs, reports, or tool output.
 
 ## Core capabilities
 
@@ -100,12 +100,14 @@ logs, reports, or command output.
    calls**. Surfaced on `/` and `/manage`.
 6. **Theme customization** (`src/core/theme_manager.py`): built-in + custom themes with
    22 design tokens, editable in `/settings`.
-7. **MCP server** (`src/mcp/server.py`): optional stdlib MCP exposing the same
-   operations to an agent. Two transports share one dispatch: stdio (client-spawned)
-   and Streamable HTTP (`--mode mcp-http`, default `:8732/mcp`) for a long-running
-   service shared by multiple sessions. HTTP mode serializes tool calls under one
-   lock so concurrent sessions cannot corrupt the shared `data/` JSON files;
-   optional Bearer auth via `--token` / `YIZHIMA_MCP_TOKEN`.
+7. **HTTP MCP service** (`src/mcp/server.py`, 22 tools): the single channel for agent
+   operations — strategy/config/theme, list/get article, **archive article + make cover +
+   put asset**, lint, preview, publish, gallery, stats, run ledger, reconciliation.
+   Streamable HTTP at `:8732/mcp` with optional Bearer auth (`YIZHIMA_MCP_TOKEN`),
+   global lock for concurrent sessions, `GET /health` for probes. stdio remains only
+   as a compatibility transport for old clients; **do not use it in this deployment**.
+8. **Web console** (`src/web/`, `:8731`): `/`, `/manage`, `/settings`, served by the same
+   container against the same mounted volume.
 
 ## Content strategy (vertical mainline + complete solutions)
 
@@ -124,19 +126,26 @@ obscure product name leading, pure-question suspense, hype ("99% don't know"), a
 stacked "5 tricks / 6 steps" phrasing (external-signal weight is high but own-sample
 data does not support it).
 
-Covers are generated by `scripts/make_cover.py` as **hand-drawn SVG technical diagrams**
-(mechanism sketch + anchor text + active-theme colors), not generic AI illustrations —
-no neon robots, no watermarks. Architecture diagrams use the same `rsvg-convert` SVG
-pipeline.
+Covers are generated server-side by `wb_make_cover` as **hand-drawn SVG technical
+diagrams** (mechanism sketch + anchor text + active-theme colors → 1536×1024 PNG), not
+generic AI illustrations — no neon robots, no watermarks. Architecture diagrams are
+written with `wb_put_asset` (SVG → PNG on the server). The agent sends only text/parameters.
 
 ## Architecture (see references/architecture.md for detail)
 
 ```
-assets/app/
-├── src/app.py            # entrypoint: --mode web | mcp ; port 8731
-├── src/paths.py         # portable path resolution (data/ + state/)
+deploy/
+├── Dockerfile            # python:3.11-slim + requests/xlrd/librsvg2
+├── docker-compose.yml    # ports 8731 (web) + 8732 (MCP), volume ./articles
+└── entrypoint.sh         # starts both processes against the same mount
+
+assets/app/               # sanitized bundle (for self-hosting, not needed by agent)
+├── src/app.py            # --mode web | mcp-http | mcp | cli
+├── src/paths.py          # portable path resolution (data/ + state/)
 ├── src/web/admin_server.py   # ThreadingHTTPServer, all /api/* endpoints
 ├── src/web/admin_*.html       # dashboard / manage / settings UIs
+├── src/mcp/server.py     # 22 HTTP MCP tools + health/session handling
+├── scripts/              # make_cover / check_code_spacing (server-side only)
 ├── src/core/
 │   ├── mp_session.py    # scan-login, token persistence, xls download
 │   ├── publish_wechat.py# draft creation from article HTML
@@ -202,8 +211,22 @@ span, and never pre-insert entities before `html.escape` (that produces `&amp;nb
 
 If a user reports lost spaces: re-publish from `/manage` (the endpoint deletes the old
 draft and creates a new one); an already-broadcast article must be re-sent from the new
-draft. Verify any article with `python3 scripts/check_code_spacing.py <article.html>`
-(exit 1 = spacing regression).
+draft. `wb_render_preview` returns the rendered HTML for a text-level check; the
+server-side regression script is `scripts/check_code_spacing.py` (run on the host, not
+by the agent).
+
+## Failure policy (no local fallback)
+
+- Probe `GET /health` (MCP) and `GET /manage` (Web) before writes. If down, stop the run,
+  log a failed ledger via `wb_write_run` (with `error`), and report the endpoint + cause.
+- Retry a failed tool call **once**; on repeated failure, stop that step and report the
+  raw error. **Never** substitute a local `python3 src/app.py ...`, a direct file read,
+  or an invented result.
+- `wb_get_strategy` is mandatory first: if it fails, do not fabricate `constraints[]` or
+  `strategyVersion`. Mark the run as cold-start/unavailable in the ledger and report it.
+- Lint errors never get bypassed: revise and recheck (≤2 rounds), otherwise no draft.
+- Archive/cover/asset tools refuse to overwrite existing files by default: use a new
+  slug or get explicit user approval for `overwrite:true`.
 
 ## Privacy & distribution notes
 

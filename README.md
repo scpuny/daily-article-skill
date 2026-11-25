@@ -1,7 +1,8 @@
-# 内容运营台 · 微信公众号本地运营控制台
+# 内容运营台 · 微信公众号远程运营控制台（HTTP MCP）
 
-> 一套跑在自己机器上的公众号内容运营工具：文章预览、一键建草稿、扫码登录、后台数据导入、指标大屏、写作策略闭环、主题定制。
-> **纯本地，仅监听 `127.0.0.1`；数据不出本机；不调用任何大模型 API。**
+> 一套跑在固定主机上的公众号内容运营工具：文章预览、一键建草稿、扫码登录、后台数据导入、指标大屏、写作策略闭环、主题定制。
+> **Agent 本机零 Python 依赖**：Web 管理台 `:8731` + MCP `:8732/mcp` 同容器、共挂载一份 `articles/`；
+> 所有操作通过 HTTP MCP 工具完成，工具失败写台账并如实汇报，**没有本地 CLI 回退、不调用任何大模型 API**。
 
 > 📌 **第一次用？直接按顺序读：一（选模式）→ 二（安装）→ 三 或 四（照着操作）。**
 > 第六章往后是配置细节、原理与维护者内容，用到再查，不影响上手。
@@ -20,9 +21,9 @@
 | 产出 | 文章 + 你点按钮建草稿 | 每天一篇 + 自动建草稿 + 运行台账 |
 | 适合 | 偶尔发、想完全掌控 | 日更、想省事 |
 
-**一个关键认知**：包本体 = 一个本地 Web 控制台 + 一组命令行能力（预览 / 质检 / 建草稿 / 看数据 / 算策略）。
-「定时任务」**不是包自带的后台服务**，它是 WorkBuddy 的一条自动化，负责每天喊 Agent 来写一篇。
-所以：**装完 Skill 不会自动出现按钮，也不会自己每天跑**——这是正常的，按第三章手动用即可。
+**一个关键认知**：服务本体 = 一个远程 Web 控制台 + HTTP MCP 工具集（策略 / 归档 / 封面 / 质检 / 渲染 / 建草稿 / 看数据 / 台账）。
+「定时任务」**不是服务自带的调度器**，它是 WorkBuddy 的一条自动化，负责每天喊 Agent 来写一篇。
+**本机不需要 Python、不需要应用包、不需要 articles 目录**——装完 Skill 不会出现本地按钮，也不会自己每天跑，这是正常的。
 
 ---
 
@@ -40,39 +41,32 @@ git clone git@github.com:scpuny/daily-article-skill.git \
 
 > 「帮我启动内容运营台」　／　「按内容运营台写一篇文章」　／　「导入这份后台数据」
 
-Agent 会读 `SKILL.md`，替你完成复制应用包、启动服务、执行命令等动作，并把访问链接给你。
-> Skill 提供的是**应用包 + 操作指令**，不是常驻服务；Web 控制台需要显式启动（见下方命令）。
+Agent 会读 `SKILL.md`，通过已注册的 `yizhima` HTTP MCP 连接器操作远程服务，并把管理台链接给你。
+> Skill 提供的是**操作指令 + 自建服务的应用包**；Agent 本机不跑服务。连接配置见 B-3。
 
-### 方式 2：不用 WorkBuddy，只跑 Web 控制台
+### 方式 2：不用 WorkBuddy，只跑远程 Web 控制台
 
 ```bash
-# 1) 取应用包（只需 assets/app/）
-cp -R <本包目录>/assets/app ~/wechat-studio
-cd ~/wechat-studio
-
-# 2) 启动（清代理变量，避免本地请求被代理干扰）
-env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
-  python3 src/app.py --mode web --port 8731
-
-# 3) 打开
-#    http://127.0.0.1:8731/manage     文章管理（日常入口）
-#    http://127.0.0.1:8731/           运营大屏（指标）
-#    http://127.0.0.1:8731/settings   系统设置
+# 服务已由部署方用 Docker Compose 托管（Web 8731 + MCP 8732，挂载 articles/ 到宿主机）
+# 打开（<HOST> 换成部署主机地址）
+#    http://<HOST>:8731/manage     文章管理（日常入口）
+#    http://<HOST>:8731/           运营大屏（指标）
+#    http://<HOST>:8731/settings   系统设置
+# 自检：curl http://<HOST>:8732/health
 ```
 
-### 首次准备清单（两种装法都要做，按顺序）
+### 首次准备清单（在**服务端**做，Agent 本机不用做）
 
 | # | 做什么 | 具体位置 / 命令 | 不做会怎样 |
 |---|---|---|---|
-| 1 | Python **3.10+** | `python3 --version` | 起不来 |
-| 2 | 可选依赖（见下） | `python3 -m pip install requests xlrd` | 基础控制台能跑，但**建草稿**和**真 `.xls` 导入**会失败 |
+| 1 | Docker + Compose | 部署主机安装 Docker / `docker-compose` | 服务起不来 |
+| 2 | 初始化文章目录 | 把 `assets/app/` 放到部署目录的 `articles/`，凭据模板改成 `secrets.json` | 找不到 `src/app.py` |
 | 3 | 建凭据文件 | `cp data/secrets.json.example data/secrets.json`，填入自己的 `appId` / `appSecret` | 扫码登录、预览可用；草稿发布与数据接口不可用 |
 | 4 | 改基础配置 | `data/config.json` 里的 `author`（署名）、`topics`（选题）、`autoPublish` | 署名不对 / 草稿不会自动建 |
 | 5 | 启动服务 → 扫码登录 → 加 IP 白名单 | 见第六章 | 草稿接口报 IP 白名单错误 |
 
-**依赖说明（诚实版）**：控制台、预览、策略计算、大屏指标**只用 Python 标准库，零依赖**；
-只有两处按需装包 —— `publish_wechat.py` 发布草稿用 `requests`，`excel_import.py` 解析真 `.xls` 用 `xlrd`。
-CSV / HTML 表格导入不依赖 `xlrd`。装了也不影响其他部分。
+**依赖说明（诚实版）**：镜像内已装 `requests`（建草稿）、`xlrd`（真 `.xls` 导入）与
+`librsvg2-bin`（封面/插图 SVG→PNG）；Agent 侧只用 HTTP MCP 工具，零依赖。
 
 > `state/`（登录态、缓存、质检报告、运行台账）在首次运行后自动生成，**不要提交、不要随包分发**。
 
@@ -127,21 +121,19 @@ CSV / HTML 表格导入不依赖 `xlrd`。装了也不影响其他部分。
 - **选题垂直主线**：编排 Skill 按「后端工程化 · 可复用架构方案」一条主线写，三个子系列约 60% 架构封装 / 20% AI 工程化（须写成方案而非工具介绍）/ 20% 排错与语言特性；素材可来自现成项目、为文章现写的最小 demo、或框架源码复刻——**不要求每篇搭一个项目**。标题公式「具体技术对象 + 可交付动作」，禁止生僻产品名打头、纯问句悬念、夸张词与「5 招 6 步」堆砌。`lint` 会对这些给出 error/warning。
 - **封面图**：用 `scripts/make_cover.py` 生成 SVG 技术示意图（机制示意 + 标题锚点 + 主题配色，输出 1536×1024 PNG），**不用 AI 通用插画**（霓虹机器人 / 发光箭头 / 3D 服务器），无水印。
 
-### A-3 命令速查（可不敲，UI 基本都点得到）
+### A-3 工具速查（全部 HTTP MCP，无本地命令）
 
-所有命令在工作目录执行，`--mode cli` 必须写在子命令前：
-
-| 想做什么 | 命令 |
+| 想做什么 | 工具 |
 |---|---|
-| 启动控制台 | `python3 src/app.py --mode web --port 8731` |
-| 取本轮写作策略 | `python3 src/app.py --mode cli strategy_engine.py get` |
-| 质检最新一篇 | `python3 src/app.py --mode cli lint --check-latest` |
-| 本地预览排版（不联网） | `python3 src/app.py --mode cli publish --html <绝对路径> --config data/config.json --dry-run --out /tmp/p.html` |
-| 检查代码块空格 | `python3 scripts/check_code_spacing.py <文章.html>` |
-| 建草稿 | `python3 src/app.py --mode cli publish --html <绝对路径> --config data/config.json --title "<标题>"` |
-| 重建画廊 | `python3 src/app.py --mode cli gallery` |
-| 看运行台账 | `python3 src/app.py --mode cli runs --list` |
-| 草稿箱对账 | `python3 src/app.py --mode cli reconcile` |
+| 取本轮写作策略 / 吸收导出 / 登记信号 | `wb_get_strategy` / `wb_ingest_feedback` / `wb_record_signals` |
+| 读配置 / 主题 / 下一选题 | `wb_get_config` / `wb_get_theme` / `wb_next_topic` |
+| 归档文章 + 重建画廊 | `wb_archive_article` / `wb_build_gallery` |
+| 生成封面 / 写文中插图 | `wb_make_cover` / `wb_put_asset`（服务端写文件并转 PNG） |
+| 质检 / 预览排版 / 建草稿 | `wb_lint_article` / `wb_render_preview` / `wb_publish_article`（`dryRun:true` 只预览） |
+| 看统计 / 台账 / 对账 | `wb_get_stats` / `wb_list_runs` / `wb_reconcile_drafts` |
+| 登记特征 / 写运行台账 | `wb_record_features` / `wb_write_run` |
+
+> 工具调用失败时**没有 CLI 回退**：探活 → 原样重试 1 次 → 仍失败则写失败台账并汇报原始错误。
 
 ### A-4 推荐节奏
 
@@ -165,17 +157,12 @@ CSV / HTML 表格导入不依赖 `xlrd`。装了也不影响其他部分。
 ### B-1 步骤 1：把编排模板放成一份 Skill
 
 ```bash
-# 项目级（推荐，跟工作目录走）
-mkdir -p <APP_HOME>/.workbuddy/skills/daily-article
-cp <本包目录>/references/daily-workflow.md \
-   <APP_HOME>/.workbuddy/skills/daily-article/SKILL.md
-
-# 或用户级（所有项目可用）
+# 用户级（所有项目可用，推荐）
 mkdir -p ~/.workbuddy/skills/daily-article
 cp <本包目录>/references/daily-workflow.md ~/.workbuddy/skills/daily-article/SKILL.md
 ```
-`APP_HOME` = 你放 `assets/app` 的工作目录（如 `~/wechat-studio`）。
-这份模板规定了「取策略 → 选题写作 → 归档 → 质检 → 建草稿 → 写台账 → 登记特征」的顺序与硬约束。
+模板已改成 **HTTP 版**：只有 `wb_*` 工具调用，没有本地命令回退；
+规定了「取策略 → 写作/封面 → 服务端归档 → 质检 → 建草稿 → 台账 → 登记特征」的顺序、容错与硬约束。
 **它是通用版**，你可以按自己的选题体系、文风、支柱规则改写。
 
 ### B-2 步骤 2：创建定时任务
@@ -184,7 +171,7 @@ cp <本包目录>/references/daily-workflow.md ~/.workbuddy/skills/daily-article
 
 > 创建一个每天 09:00 执行的定时任务：读取 `~/.workbuddy/skills/daily-article/SKILL.md`，
 > 严格按其中流程写一篇中文技术文章并建公众号草稿（不群发），失败也要写运行台账；
-> 工作目录设为 `~/wechat-studio`。
+> 已注册 yizhima HTTP MCP 连接器；本机不需要 articles 目录。
 
 WorkBuddy 会生成一条 recurring 自动化。**方式 b** 是它背后的字段，手动核对时用：
 
@@ -193,53 +180,32 @@ WorkBuddy 会生成一条 recurring 自动化。**方式 b** 是它背后的字�
 | 名称 | 每日文章创作 |
 | 类型 | 周期性（recurring） |
 | 频率 | `FREQ=DAILY;BYHOUR=9;BYMINUTE=0`（每天 09:00；换成别的时刻改 `BYHOUR`） |
-| 工作目录 `cwds` | `APP_HOME` 的**绝对路径** |
+| 工作目录 `cwds` | 任一存在的目录（仅作 Agent 工作区，不存业务数据） |
 | `prompt` | 见下方模板 |
 
 `prompt` 模板（复制后把两个占位符换成你的真实路径）：
 ```text
-读取 <编排 Skill 的绝对路径>/SKILL.md，严格按其中第 2 节顺序执行：
-取写作策略并逐条落实 constraints[] → 按垂直主线与 60/20/20 配比选题（素材可来自现成项目 / 现写最小 demo / 源码复刻）→ 用 make_cover.py 生成 SVG 封面 → 写作与配图 →
-月份归档并把记录插入 data/index.json 最前面 → 重建画廊 → lint 质量闸门 →
-（autoPublish=true 时）建公众号草稿 → 写运行台账 → 登记本轮特征与假设 → 汇报。
+读取 <编排 Skill 的绝对路径>/SKILL.md，严格按其中第 2 节顺序执行（全部用 HTTP MCP 工具）：
+wb_get_strategy 取策略并逐条落实 constraints[] → 按垂直主线与 60/20/20 配比选题 →
+wb_make_cover 生成封面 / wb_put_asset 写入插图 → wb_archive_article 服务端归档 + wb_build_gallery →
+wb_lint_article 质量闸门 →（autoPublish=true 时）wb_publish_article 建草稿 →
+wb_write_run 写台账 + wb_record_features 登记特征与假设 → 汇报。
 
-工作目录：<APP_HOME 绝对路径>；命令一律在该目录下执行。
-SKILL.md 中的 wb_* MCP 工具若当前会话未注册，一律走其第 3 节 CLI 回退命令，
-不要跳过步骤、不要自行简化流程（两者共用 src/core，产物一致）。
+不使用本地 Python 脚本，也没有 CLI 回退。工具不可用就按 Skill 第 6 节容错：
+探活 → 原样重试 1 次 → 仍失败写失败台账并如实汇报，绝不伪造产物或跳过步骤。
 硬约束：只建草稿不群发；原创需后台手动勾选；lint 有 error 不建草稿；
-不伪造统计指标；凭据只从 data/secrets.json 读取，绝不写进文章、日志或汇报。
-失败也要写一条运行台账并如实说明原因。
+不伪造统计指标；凭据只在服务端 secrets.json，绝不写进文章、日志或汇报。
 ```
 
-### B-3 步骤 3（可选）：注册 MCP，让它走工具而不是命令行
+### B-3 步骤 3（必需）：注册 HTTP MCP 连接器
 
-**不配也能跑**——模板里有完整 CLI 回退。若想让定时任务调用 `wb_*` 工具，把下面条目**合并**
-进 `~/.workbuddy/mcp.json` 的 `mcpServers`（不要覆盖已有条目），然后在连接器管理里信任并启用：
+模板**只走工具**，没有 CLI 回退。把下面条目**合并**进 `~/.workbuddy/mcp.json` 的 `mcpServers`
+（不要覆盖已有条目），然后在连接器管理里信任并启用：
 
 ```json
 {
   "mcpServers": {
-    "wechat-studio": {
-      "type": "stdio",
-      "command": "<python3 解释器的绝对路径>",
-      "args": ["<APP_HOME>/src/app.py", "--mode", "mcp", "--home", "<APP_HOME>"]
-    }
-  }
-}
-```
-
-**多会话共用一份数据**时改用 HTTP 常驻模式（MCP Streamable HTTP，全部 19 个工具走 HTTP，
-服务端全局串行锁避免并发写 JSON 丢数据）：
-
-```bash
-python3 src/app.py --mode mcp-http --home <APP_HOME> --port 8732
-# 或 Docker Compose：见源工程 deploy/ 目录（镜像 + 挂载 articles/ 到宿主机）
-```
-
-```json
-{
-  "mcpServers": {
-    "wechat-studio": {
+    "yizhima": {
       "type": "http",
       "url": "http://<主机>:8732/mcp",
       "headers": { "Authorization": "Bearer <token>" }
@@ -248,17 +214,19 @@ python3 src/app.py --mode mcp-http --home <APP_HOME> --port 8732
 }
 ```
 
-`--token` 或环境变量 `YIZHIMA_MCP_TOKEN` 启用 Bearer 鉴权；不设则无鉴权（仅限本机/可信内网）。
+服务端由 Docker Compose 常驻：`Web :8731` + `MCP :8732`，挂载 `articles/` 到宿主机，
+22 个工具共用一份 data/state，全局串行锁避免并发写 JSON 丢数据；
+`YIZHIMA_MCP_TOKEN` 启用 Bearer 鉴权（内网暴露时必设）。
+`GET http://<主机>:8732/health` 与 `GET http://<主机>:8731/manage` 用于探活。
 
 ### B-4 步骤 4：验证它真的跑起来了
 
 1. **先手动触发一次**：对 WorkBuddy 说「现在按每日创作流程跑一次」，别等到第二天才发现配错。
-2. 检查四样东西：
-   - `data/content/<YYYY-MM>/` 有新文章与封面
-   - `state/lint_report.json` 的 `ok`
-   - `state/runs/<YYYY-MM-DD>.json` 有一条台账（**失败也会写**，`error` 字段就是原因）
+2. 检查四样东西（都可以用工具看，文件在服务端）：
+   - `wb_list_articles` 能看到新记录，`cover` 指向 `YYYY-MM/assets/xxx-cover.png`
+   - `wb_lint_article(articleId:0)` 的 `ok`
+   - `wb_list_runs` 有一条台账（**失败也会写**，`error` 字段就是原因）
    - 公众号后台草稿箱多了一篇
-3. 回看台账：`python3 src/app.py --mode cli runs --list`
 
 | 现象 | 先查什么 |
 |---|---|
@@ -405,21 +373,26 @@ python3 src/app.py --mode mcp-http --home <APP_HOME> --port 8732
 ├── scripts/build_skill.py        # 一键重建脱敏包
 └── dist/                         # 打包产物（不入库）
 
-assets/app/
-├── src/app.py                    # 唯一入口：--mode web | mcp | mcp-http | cli
+deploy/                           # Docker Compose 部署（服务端）
+├── Dockerfile                    # Python 3.11 + requests/xlrd/librsvg2
+├── docker-compose.yml            # 8731 Web + 8732 MCP，挂载 articles/
+└── entrypoint.sh                 # 同时拉起 Web 与 MCP 两个进程
+
+assets/app/                       # 脱敏应用包（仅服务端自助部署时用）
+├── src/app.py                    # 入口：--mode web | mcp-http | mcp | cli
 ├── src/paths.py                  # 路径层（data/ 与 state/ 定位）
 ├── src/web/                      # admin_server.py + 三个页面
 ├── src/core/                     # 登录/发布/统计/策略/质检/主题/台账
-├── src/mcp/server.py             # 可选 MCP（stdio / Streamable HTTP 双传输）
+├── src/mcp/server.py             # 22 个 HTTP MCP 工具（stdio 仅兼容旧客户端）
+├── scripts/                      # make_cover / check_code_spacing（服务端执行）
 └── data/                         # config / themes / index / secrets 模板
 ```
 
-三种入口：
+运行形态（服务端，Agent 本机不执行任何命令）：
 ```bash
-python3 src/app.py --mode web --port 8731        # Web 控制台
-python3 src/app.py --mode mcp --home <目录>      # stdio MCP，由宿主拉起
-python3 src/app.py --mode mcp-http --port 8732   # HTTP 常驻 MCP，多会话共用
-python3 src/app.py --mode cli lint --check-latest # 透传执行 core 脚本
+cd <部署目录> && docker-compose up -d --build
+curl http://127.0.0.1:8732/health   # MCP 探活
+curl http://127.0.0.1:8731/manage   # 管理台探活
 ```
 账号身份（`login_appid` / `__biz`）完全由配置与数据驱动，不写死在代码里——换公众号只改 `secrets.json` + `config.json`。
 
@@ -457,7 +430,7 @@ A：电脑休眠、WorkBuddy 未运行、`cwds` 路径写错、任务被暂停�
 A：依次查 `autoPublish`、`secrets.json`、登录态是否过期、出网 IP 是否换了（重加白名单）、lint 是否有 error 阻断。
 
 **Q：公众号里代码块的空格没了（`SELECTid`、`FROMorders`）？**
-A：旧版渲染器把空格单独包成一个 `<span>`，被微信编辑器 trim 掉了。升级到新版后，在 `/manage` 重新点「**一键发布到公众号**」即可 —— 它会自动删掉旧草稿、重建新草稿；**已经群发出去的文章不会自动变**，需要把新草稿再群发一次。想先确认排版：`python3 scripts/check_code_spacing.py <文章.html>`，会逐行比对源码块与渲染结果，少一个空格就报错。
+A：旧版渲染器把空格单独包成一个 `<span>`，被微信编辑器 trim 掉了。升级到新版后，在 `/manage` 重新点「**一键发布到公众号**」即可 —— 它会自动删掉旧草稿、重建新草稿；**已经群发出去的文章不会自动变**，需要把新草稿再群发一次。Agent 想先确认排版可用 `wb_render_preview` 看渲染文本；服务端回归脚本是 `scripts/check_code_spacing.py`（由部署方在服务端运行）。
 
 **Q：需要公网 / 域名 / 服务器吗？**
 A：不需要，服务仅监听 `127.0.0.1`。但**定时任务模式**要求到点本机开着 WorkBuddy。

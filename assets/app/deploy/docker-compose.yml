@@ -1,0 +1,33 @@
+# yizhima 常驻服务：Web 管理台（8731）+ MCP Streamable HTTP（8732）
+# 部署目录布局：
+#   /home/scpun/yizhima-mcp/
+#     ├── docker-compose.yml
+#     ├── .env                 # MCP_TOKEN=xxx（不要提交）
+#     └── articles/            # 整个文章目录挂载（src/ + data/ + state/ + scripts/）
+#
+# 启动：docker-compose up -d --build
+# 验证：curl http://127.0.0.1:8732/health && curl http://127.0.0.1:8731/
+
+services:
+  yizhima-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: yizhima-mcp:2.1
+    container_name: yizhima-mcp
+    restart: unless-stopped
+    ports:
+      - "8731:8731"            # 管理台 /manage、/settings、大屏 /
+      - "8732:8732"            # MCP /mcp、/health
+    environment:
+      TZ: Asia/Shanghai
+      YIZHIMA_HOME: /data/articles
+      YIZHIMA_MCP_TOKEN: ${MCP_TOKEN:-}
+    volumes:
+      - ./articles:/data/articles
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8732/health', timeout=3); urllib.request.urlopen('http://127.0.0.1:8731/manage', timeout=3)"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 10s

@@ -9,6 +9,7 @@ build_skill.py — 重新生成「内容运营台」脱敏 SKILL 分发包。
        - data/  仅复制白名单文件（config.json / themes.json / index.json /
                 secrets.json.example / .gitignore），剔除真实 secrets.json、
                 state/、content/、*.jsonl、*.log
+       - deploy/ 同步 Docker Compose 三件套（Dockerfile / docker-compose.yml / entrypoint.sh）
        - 全局把原品牌名替换为中性「内容运营台」
   2. 保留手写文档（SKILL.md / README.md / references/ / assets/screenshots/）。
   3. 打包整个 skill 目录为 dist/wechat-article-studio.zip
@@ -181,6 +182,20 @@ def _copy_scripts(src_root: str) -> None:
         print(f"  ✓ scripts/ 同步")
 
 
+def _copy_deploy(src_root: str) -> None:
+    """同步 Docker Compose 部署文件（Web :8731 + MCP :8732）。"""
+    src = os.path.join(src_root, "deploy")
+    if not os.path.isdir(src):
+        return
+    dst = os.path.join(APP_DST, "deploy")
+    os.makedirs(dst, exist_ok=True)
+    for name in ("Dockerfile", "docker-compose.yml", "entrypoint.sh", ".env.example"):
+        full = os.path.join(src, name)
+        if os.path.isfile(full):
+            shutil.copy2(full, os.path.join(dst, name))
+    print("  ✓ deploy/ 同步")
+
+
 def _privacy_scan() -> None:
     hits = []
     # 业务数据关卡：index.json 必须是空数组，真实文章索引不允许随包分发
@@ -259,6 +274,7 @@ def main() -> None:
     _copy_src(src_root)
     _copy_data(src_root)
     _copy_scripts(src_root)
+    _copy_deploy(src_root)
 
     print("[2/4] 隐私兜底扫描…")
     _privacy_scan()
