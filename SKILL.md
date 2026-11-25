@@ -106,8 +106,16 @@ real credentials into articles, logs, reports, or tool output.
    Streamable HTTP at `:8732/mcp` with optional Bearer auth (`YIZHIMA_MCP_TOKEN`),
    global lock for concurrent sessions, `GET /health` for probes. stdio remains only
    as a compatibility transport for old clients; **do not use it in this deployment**.
-8. **Web console** (`src/web/`, `:8731`): `/`, `/manage`, `/settings`, served by the same
-   container against the same mounted volume.
+8. **Web console** (`:8731`): `/`, `/manage`, `/settings`. The three pages are a
+   **Vue 3 + Vite + TypeScript** app under `web/` (3 independent build entries, shared
+   typed API layer in `web/src/api.ts` + types in `web/src/types.ts`, dynamic-import chunks
+   for manage/settings engines). Build with `cd web && npm install && npm run build`;
+   output lands in `web/dist/`. The Python backend (`src/web/admin_server.py`) serves
+   `web/dist/` when present (with `immutable` long-cache for hashed `/assets/`) and
+   transparently falls back to the legacy single-file HTML (`src/web/admin_*.html`) when
+   `dist/` is absent — so an unbuilt checkout still works. Deploy with
+   `bash scripts/deploy_web.sh`; everything is served by the same container against the
+   same mounted volume.
 
 ## Content strategy (vertical mainline + complete solutions)
 

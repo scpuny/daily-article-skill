@@ -18,13 +18,22 @@ Web 管理台（`:8731`）与 MCP Streamable HTTP（`:8732/mcp`），共用宿�
 - `src/paths.py`：可移植路径层，定位 `data/`（配置/文章/主题）与 `state/`（运行态/登录态/缓存）。
 - `src/mcp/server.py`：22 个工具，全局串行锁保护共享 data/state；`GET /health` 探活。
 
-## 三大页面
+## 三大页面（Vue 3 + Vite + TS）
 
-| 路由 | 文件 | 作用 |
-|------|------|------|
-| `/` | `admin_ui.html` | 内容运营大屏：六个视图图表墙（含内容诊断）、文章矩阵 |
-| `/manage` | `admin_manage.html` | 文章管理：左列表 + 右预览 + 主题切换 + 一键发布草稿 + 登录态弹窗 + 数据导入 |
-| `/settings` | `admin_settings.html` | 系统设置：选题/读者/篇幅/配图/发布开关/主题/凭据 |
+前端是 `web/` 下的 Vue 3 工程，3 个独立构建入口；后端 `src/web/admin_server.py` 优先 serve
+`web/dist/`，产物缺失时回退旧单文件 `src/web/admin_*.html`。改前端后跑
+`cd web && npm run build` + `bash scripts/deploy_web.sh`。
+
+| 路由 | Vue 入口 | 旧版回退文件 | 作用 |
+|------|----------|--------------|------|
+| `/` | `web/index.html` → `src/App.vue` | `admin_ui.html` | 内容运营大屏：六个视图图表墙（含内容诊断）、文章矩阵 |
+| `/manage` | `web/manage.html` → `src/ManageApp.vue` | `admin_manage.html` | 文章管理：左列表 + 右预览 + 主题切换 + 一键发布草稿 + 登录态弹窗 + 数据导入 |
+| `/settings` | `web/settings.html` → `src/SettingsApp.vue` | `admin_settings.html` | 系统设置：选题/读者/篇幅/配图/发布开关/主题/凭据 |
+
+- `web/src/api.ts` / `types.ts`：类型化 fetch 与共享数据契约；`web/src/engine/*.ts`：由旧内联
+  脚本机械平移的引擎（tracked via `@ts-nocheck`），写响应式 `store*.ts`，Vue 模板以 `v-html`
+  承接，保证 UI 零回归；管理/设置引擎用动态 import 按需加载。
+- `/assets/*`（Vite hash 产物）返回 `public, max-age=31536000, immutable`；HTML 仍 `no-store`。
 
 ## HTTP MCP 工具（22 个，Agent 唯一通道）
 

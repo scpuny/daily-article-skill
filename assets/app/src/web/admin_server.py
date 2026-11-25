@@ -60,6 +60,20 @@ UI_PATH = paths.web_file("admin_ui.html")
 MANAGE_PATH = paths.web_file("admin_manage.html")
 SETTINGS_PATH = paths.web_file("admin_settings.html")
 
+# Vue3 + Vite 构建产物（articles/web/dist/）。存在则优先使用；不存在时自动回退到
+# 上面的旧单文件 HTML，保证未构建 / 构建失败的机器上管理台仍可用。
+DIST_DIR = os.path.join(paths.home(), "web", "dist")
+VUE_INDEX = os.path.join(DIST_DIR, "index.html")
+VUE_MANAGE = os.path.join(DIST_DIR, "manage.html")
+VUE_SETTINGS = os.path.join(DIST_DIR, "settings.html")
+
+
+def _vue_page(path):
+    """返回该路由对应的 Vue 产物 HTML 路径；产物不存在则返回 None（走旧版回退）。"""
+    if os.path.isfile(path):
+        return path
+    return None
+
 # 允许前端修改的配置键（白名单，避免写入无关字段）
 # 与 config.json 现有的全部键一一对应，设置页可完整可视化编辑
 CONFIG_WRITABLE = {
@@ -229,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_file(self, path):
+    def _send_file(self, path, cache=None):
         if not path or not os.path.isfile(path):
             self._send(404, {"error": "file not found"})
             return
@@ -244,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache or "no-store")
         self.end_headers()
         self.wfile.write(data)
 
@@ -265,13 +279,23 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path in ("/", "/index.html"):
-            self._send_file(UI_PATH)
+            self._send_file(_vue_page(VUE_INDEX) or UI_PATH)
             return
         if path in ("/manage", "/manage.html"):
-            self._send_file(MANAGE_PATH)
+            self._send_file(_vue_page(VUE_MANAGE) or MANAGE_PATH)
             return
         if path in ("/settings", "/settings.html"):
-            self._send_file(SETTINGS_PATH)
+            self._send_file(_vue_page(VUE_SETTINGS) or SETTINGS_PATH)
+            return
+        if path.startswith("/assets/"):
+            # Vite hash 产物：文件名带内容哈希，可长缓存；目录穿越防护。
+            rel = urllib.parse.unquote(path[len("/assets/"):])
+            fp = os.path.normpath(os.path.join(DIST_DIR, "assets", rel))
+            if (fp.startswith(os.path.join(DIST_DIR, "assets") + os.sep)
+                    and os.path.isfile(fp)):
+                self._send_file(fp, cache="public, max-age=31536000, immutable")
+            else:
+                self._send(404, {"error": "asset not found"})
             return
         if path.startswith("/files/"):
             # 以文章所在目录为基准地址提供文件，使 HTML 内 assets/ 相对引用可解析
