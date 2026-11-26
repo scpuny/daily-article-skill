@@ -743,19 +743,52 @@ def render_with_theme(blocks, img_map, tokens=None, config_path=None,
 
 
 # ---------- 3. 微信 API ----------
-def net(method, url, data=None, headers=None, timeout=30, retries=5):
+# 总时长预算（秒）：一次 /api/publish 串调微信多个 API，若无限重试会在反代网关
+# 阈值内堆成超时（503）。设 PUBLISH_DEADLINE 给整条发布链路一个硬性上限，
+# 每次网络调用只消耗「剩余预算」，预算耗尽即快速失败，避免无限堆积。
+PUBLISH_DEADLINE = float(os.environ.get("PUBLISH_DEADLINE", "45"))
+
+
+def net(method, url, data=None, headers=None, timeout=30, retries=3, deadline=None):
+    """带退避重试的 HTTP 调用。
+
+    - timeout: 单次请求读超时（秒）。
+    - retries: 最多尝试次数（仅对网络类异常生效，HTTP 4xx/5xx 不盲目重试）。
+    - deadline: 剩余时间预算（秒）。为 None 时不限（向后兼容）；传入时每次
+      尝试用「剩余预算」作超时，耗尽即停止重试并抛错。
+    """
+    started = time.time()
+    remaining = None if deadline is None else deadline
     last = None
     for i in range(retries):
+        # 预算耗尽 → 不再重试，直接抛最后一次错误，保证确定性快速失败
+        if remaining is not None and remaining <= 0:
+            break
+        if i == 0:
+            sleep_next = 0
         try:
+            # 单次超时取「配置超时」与「剩余预算」的较小值
+            this_to = timeout if remaining is None else max(1.0, min(timeout, remaining))
+            t0 = time.time()
             req = urllib.request.Request(url, data=data, method=method)
             if headers:
                 for k, v in headers.items():
                     req.add_header(k, v)
-            return urllib.request.urlopen(req, timeout=timeout).read()
+            body = urllib.request.urlopen(req, timeout=this_to).read()
+            if remaining is not None:
+                remaining -= (time.time() - t0)
+            return body
         except Exception as e:
             last = e
-            time.sleep(1 + i)
-    raise RuntimeError(f"网络请求失败(重试{retries}次): {last}")
+            if remaining is not None:
+                remaining -= (time.time() - t0)
+            # 最后一次尝试不再 sleep
+            if i == retries - 1 or (remaining is not None and remaining <= 0):
+                break
+            time.sleep(min(1 + i, max(0.0, remaining) if remaining is not None else 1 + i))
+    raise RuntimeError(
+        f"网络请求失败(已重试{retries}次): {last}"
+        + (f" [预算 {deadline}s 耗尽]" if deadline is not None else ""))
 
 
 def get_access_token(appid, secret, cache_dir=None):
@@ -771,7 +804,7 @@ def get_access_token(appid, secret, cache_dir=None):
             pass
     url = ("https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential"
            f"&appid={appid}&secret={secret}")
-    resp = json.loads(net("GET", url, timeout=30))
+    resp = json.loads(net("GET", url, timeout=15, deadline=PUBLISH_DEADLINE))
     if "access_token" not in resp:
         raise RuntimeError(f"获取 access_token 失败: {resp}")
     with open(cache, "w") as f:
@@ -789,7 +822,7 @@ def upload_image(access_token, path):
     if HAVE_REQUESTS:
         with open(path, "rb") as f:
             resp = requests.post(url, files={"media": (os.path.basename(path), f, ctype)},
-                                timeout=60).json()
+                                timeout=30).json()
     else:
         boundary = "----wx" + os.urandom(8).hex()
         data = open(path, "rb").read()
@@ -798,7 +831,7 @@ def upload_image(access_token, path):
                  f'filename="{os.path.basename(path)}"\r\n').encode()
         body += f"Content-Type: {ctype}\r\n\r\n".encode() + data + b"\r\n"
         body += f"--{boundary}--\r\n".encode()
-        resp = json.loads(net("POST", url, data=body, timeout=60))
+        resp = json.loads(net("POST", url, data=body, timeout=30, deadline=PUBLISH_DEADLINE))
     if "media_id" not in resp:
         raise RuntimeError(f"上传素材失败: {resp}")
     return resp
@@ -807,15 +840,17 @@ def upload_image(access_token, path):
 def create_draft(access_token, article):
     url = f"https://api.weixin.qq.com/cgi-bin/draft/add?access_token={access_token}"
     payload = json.dumps({"articles": [article]}, ensure_ascii=False).encode("utf-8")
-    return json.loads(net("POST", url, data=payload, timeout=30,
-                          headers={"Content-Type": "application/json"}))
+    return json.loads(net("POST", url, data=payload, timeout=20,
+                          headers={"Content-Type": "application/json"},
+                          deadline=PUBLISH_DEADLINE))
 
 
 def delete_draft(access_token, media_id):
     url = f"https://api.weixin.qq.com/cgi-bin/draft/delete?access_token={access_token}"
     payload = json.dumps({"media_id": media_id}).encode("utf-8")
-    return json.loads(net("POST", url, data=payload, timeout=30,
-                          headers={"Content-Type": "application/json"}))
+    return json.loads(net("POST", url, data=payload, timeout=20,
+                          headers={"Content-Type": "application/json"},
+                          deadline=PUBLISH_DEADLINE))
 
 
 # ---------- 主流程 ----------
