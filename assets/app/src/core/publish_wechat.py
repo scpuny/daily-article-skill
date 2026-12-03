@@ -597,6 +597,59 @@ def inline_html(segs):
     return "".join(out)
 
 
+def _growth_context(html_path=None):
+    """从 index.json 推断文章所属系列与同系列篇数；供文末组件用。
+
+    读不到（历史文章 / 未归类）时返回 (None, 0)，文末组件自动省略系列提示，
+    不臆造系列名，也不影响关注引导与互动钩子。
+    """
+    if not html_path:
+        return None, 0
+    try:
+        idx = paths.read_json(paths.index(), [])
+        base = os.path.basename(str(html_path))
+        art = next((a for a in idx if isinstance(a, dict)
+                    and os.path.basename(str(a.get("html") or "")) == base), None)
+        if not art or not art.get("series"):
+            return None, 0
+        name = str(art["series"])
+        n = sum(1 for a in idx if isinstance(a, dict) and (a.get("series") or "") == name)
+        return name, n
+    except Exception:
+        return None, 0
+
+
+def render_growth(growth, series=None, series_count=0):
+    """文末增长组件：关注引导 + 系列提示 + 互动钩子（纯文本，公众号正文禁外链）。
+
+    仅在发布渲染时追加，不写入归档 html/md 源文件 → 不影响 lint、不覆盖历史。
+    growth.enabled=false 时返回空串；三段文案任一为空自动省略。
+    颜色全部走主题变量，与文章主体一致。
+    """
+    if not isinstance(growth, dict) or not growth.get("enabled", True):
+        return ""
+    rows = []
+
+    def row(text, color, weight="400"):
+        t = str(text or "").strip()
+        if t:
+            rows.append(
+                f'<p style="margin:0 0 10px;font-size:14px;line-height:1.8;'
+                f'color:{color};font-weight:{weight};font-family:{FONT};">{esc(t)}</p>')
+
+    row(growth.get("followText"), ACCENT, "700")
+    if series:
+        tpl = str(growth.get("seriesText") or "").strip()
+        if tpl:
+            row(tpl.replace("{series}", str(series)).replace("{n}", str(series_count)), MUTED)
+    row(growth.get("engageText"), INK)
+    if not rows:
+        return ""
+    return (f'<section style="margin:34px 0 6px;padding:18px 18px 8px;'
+            f'background:{SUMMARY_BG};border-radius:10px;border-top:2px solid {ACCENT};">'
+            f'{"".join(rows)}</section>')
+
+
 def render(blocks, img_map):
     out = []
     # 注意：公众号正文不以封面图开头——封面仅作为草稿 thumb 与网页版 hero 使用，
@@ -703,6 +756,12 @@ def render(blocks, img_map):
                 f'color:{MUTED};font-style:italic;margin:20px 0;font-family:{FONT};'
                 f'line-height:1.8;">{inline_html(b["segs"])}</section>'
             )
+    # G3 文末增长组件：在遍历 blocks 后、返回前注入，不写归档源文件。
+    growth = getattr(render, "_growth", None)
+    if growth is not None:
+        out.append(render_growth(growth,
+                                 getattr(render, "_series", None),
+                                 getattr(render, "_series_count", 0)))
     return "".join(out)
 
 
@@ -733,11 +792,16 @@ SAMPLE_BLOCKS = [
 
 
 def render_with_theme(blocks, img_map, tokens=None, config_path=None,
-                      kicker=None, title=None, subtitle=None):
-    """按指定主题渲染 blocks，返回 (html, applied_tokens)。线程安全。"""
+                      kicker=None, title=None, subtitle=None,
+                      growth=None, series=None, series_count=0):
+    """按指定主题渲染 blocks，返回 (html, applied_tokens)。线程安全。
+
+    growth/series 为 G3 文末组件入参；不传则不注入（兼容旧调用）。
+    """
     with THEME_LOCK:
         applied = apply_theme(tokens=tokens, config_path=config_path)
         render._kicker, render._title, render._subtitle = kicker, title, subtitle
+        render._growth, render._series, render._series_count = growth, series, series_count
         content = render(blocks, img_map)
     return content, applied
 
@@ -903,11 +967,17 @@ def publish_html(html_path, config_path, replace=None, title_override=None,
                 thumb = r["media_id"]
         thumb = img_map.get("__cover_thumb__") or thumb
 
+    # G3：文末组件只在发布渲染时注入，cfg.growth 来自 config.json（远程唯一真源）。
+    growth = cfg.get("growth")
+    series, series_count = _growth_context(html_path)
     with THEME_LOCK:
         apply_theme(tokens=theme, config_path=config_path)
         render._kicker = ex.kicker
         render._title = ex.title
         render._subtitle = ex.subtitle
+        render._growth = growth
+        render._series = series
+        render._series_count = series_count
         content = render(blocks, img_map)
 
     title = (title_override or ex.title or "").strip()

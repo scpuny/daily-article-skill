@@ -38,6 +38,8 @@ CONTRACT = {
                         "effect": "由启用的主题派生，不接受手工修改"},
     "wechatAccountId": {"status": "partial", "consumer": "仅展示",
                         "effect": "仅作记录，不参与任何接口调用"},
+    "growth":          {"status": "live", "consumer": "publish_wechat.render 文末组件",
+                        "effect": "发布时注入关注引导/系列提示/互动钩子，不写归档源文件"},
 }
 
 

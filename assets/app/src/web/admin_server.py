@@ -81,7 +81,7 @@ def _vue_page(path):
 CONFIG_WRITABLE = {
     "topics", "audience", "wordRange", "imageStyle", "skipImages",
     "autoPublish", "publishTarget", "author", "appId", "appSecret",
-    "wechatAccountId", "themeName",
+    "wechatAccountId", "themeName", "growth",
 }
 
 # 配置消费契约在 src/core/config_contract.py 单一维护，MCP 与管理台共用。
@@ -210,14 +210,19 @@ def _theme_preview(tokens, article_id=None):
                         src = b["img"]
                         rel = os.path.join(base, src) if not os.path.isabs(src) else src
                         img_map[src] = "/files/" + urllib.parse.quote(rel)
+                growth = paths.load_config().get("growth")
+                series, sn = publish_wechat._growth_context(fp)
                 content, applied = publish_wechat.render_with_theme(
                     ex.blocks, img_map, tokens=tokens,
-                    kicker=ex.kicker, title=ex.title, subtitle=ex.subtitle)
+                    kicker=ex.kicker, title=ex.title, subtitle=ex.subtitle,
+                    growth=growth, series=series, series_count=sn)
                 return content, applied, art.get("title", "")
     content, applied = publish_wechat.render_with_theme(
         publish_wechat.SAMPLE_BLOCKS, {}, tokens=tokens,
         kicker="TECH SHARE", title="主题定制 · 实时预览",
-        subtitle="下方色板改动会立即反映到这段公众号排版")
+        subtitle="下方色板改动会立即反映到这段公众号排版",
+        growth=paths.load_config().get("growth"),
+        series="示例系列", series_count=3)
     return content, applied, "示例文章"
 
 

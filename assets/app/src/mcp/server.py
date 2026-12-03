@@ -511,12 +511,22 @@ def t_archive_article(a):
         os.makedirs(os.path.dirname(fp), exist_ok=True)
         with open(fp, "w", encoding="utf-8") as f:
             f.write(text)
+    # G2 系列化：显式 series 优先；未传时按标题从 series_state/strategy_log 推断，
+    # 推断不到留空（None），不臆造系列。
+    series_name = str(a.get("series") or "").strip() or None
+    if not series_name:
+        try:
+            import series_util
+            series_name = series_util.series_of(str(a.get("title") or ""))
+        except Exception:
+            series_name = None
     rec = {"date": date, "title": str(a.get("title") or ""),
            "subtitle": str(a.get("subtitle") or ""),
            "summary": str(a.get("summary") or ""), "tags": a.get("tags") or [],
            "html": html_rel, "md": md_rel if md_rel in texts else None,
            "cover": str(cover) if cover else None,
            "publish": None, "quality": None, "uid": uid,
+           "series": series_name,
            # S2：写作日即 date；发表日发表后填，写作期不臆造
            "write_date": date, "publish_date": None}
     idx = paths.read_json(paths.index(), [])
@@ -560,6 +570,8 @@ def t_archive_article(a):
         e["summary"] = str(a.get("summary") or e.get("summary") or "")
         e["tags"] = a.get("tags") or e.get("tags") or []
         e["cover"] = str(cover) if cover else e.get("cover")
+        if series_name:
+            e["series"] = series_name      # G2：显式指定时刷新，未指定时保留原值
         e["html"] = html_rel
         if md_rel in texts:
             e["md"] = md_rel
@@ -732,6 +744,17 @@ def t_backfill_identity(a):
     return result
 
 
+def t_backfill_series(a):
+    """G2：按 strategy_log.pillar + series_state.written 回填 index.json 的 series 字段。
+
+    dryRun=true 只预演不写盘；overwrite=false 保留已手工指定的 series。
+    无法归类的条目标 series=null，不臆造；统计里列出未命中标题。
+    """
+    import series_util
+    return series_util.backfill(dry_run=bool(a.get("dryRun")),
+                                overwrite=bool(a.get("overwrite")))
+
+
 def t_export_sqlite(a):
     """S3：把全部 json/jsonl 导出为 SQLite 只读投影，返回各表行数与源文件对齐校验。"""
     import export_sqlite
@@ -804,6 +827,7 @@ HANDLERS = {
     "wb_archive_article": t_archive_article,
     "wb_backfill_uid": t_backfill_uid,
     "wb_backfill_identity": t_backfill_identity,
+    "wb_backfill_series": t_backfill_series,
     "wb_join_coverage": t_join_coverage,
     "wb_export_sqlite": t_export_sqlite,
 }
@@ -847,6 +871,7 @@ TOOLS = [
     {"name": "wb_backfill_uid", "description": "存量回填 article_uid（幂等，只补缺失不覆盖）；dryRun=true 只预演；发现重复 uid 自动回滚不写盘", "inputSchema": _schema({"dryRun": B})},
     {"name": "wb_backfill_identity", "description": "S2 存量回填：feedback/strategy_log/detail_index/runs 四类一次性补 article_uid 与 write_date/publish_date 分列（幂等、只补空、dryRun 预演）", "inputSchema": _schema({"dryRun": B})},
     {"name": "wb_join_coverage", "description": "校验跨文件物理 JOIN 覆盖率：四类写入侧各自带 article_uid 的篇数/孤儿数与日期分列完整度（只读）", "inputSchema": _schema({})},
+    {"name": "wb_backfill_series", "description": "G2 系列化：按 strategy_log.pillar + series_state 回填 index.json 的 series 字段（幂等，不覆盖手工指定）；dryRun=true 只预演", "inputSchema": _schema({"dryRun": B, "overwrite": B})},
     {"name": "wb_export_sqlite", "description": "S3 一键导出：从 json/jsonl 全量重建 state/yizhima.db（只读投影，幂等覆盖），返回 13 张表行数与源文件对齐校验；dryRun=true 只统计不写库", "inputSchema": _schema({"dryRun": B})},
 ]
 
@@ -864,6 +889,7 @@ AUTO_EXPORT_TOOLS = frozenset({
     "wb_write_run",           # state/runs
     "wb_backfill_uid",        # index.json
     "wb_backfill_identity",   # feedback/log/detail_index/runs
+    "wb_backfill_series",     # index.json（G2 系列化）
 })
 
 

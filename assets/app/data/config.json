@@ -6,8 +6,8 @@
   ],
   "audience": "有一定基础的中高级开发者",
   "wordRange": [
-    1200,
-    2500
+    2500,
+    4000
   ],
   "imageStyle": "flat illustration",
   "skipImages": false,
@@ -15,5 +15,11 @@
   "publishTarget": "wechat",
   "author": "内容运营台",
   "wechatAccountId": "",
-  "themeName": "极光蓝紫"
+  "themeName": "极光蓝紫",
+  "growth": {
+    "enabled": true,
+    "followText": "关注「内容运营台」，每周拿走一套能抄走的生产级封装",
+    "seriesText": "本文属于「{series}」，共 {n} 篇",
+    "engageText": "如果这篇帮你少踩一个坑，点个赞或转发给同事"
+  }
 }
