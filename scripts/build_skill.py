@@ -10,6 +10,7 @@ build_skill.py — 重新生成「内容运营台」脱敏 SKILL 分发包。
                 secrets.json.example / .gitignore），剔除真实 secrets.json、
                 state/、content/、*.jsonl、*.log
        - deploy/ 同步 Docker Compose 三件套（Dockerfile / docker-compose.yml / entrypoint.sh）
+       - web/   同步 Vue3+Vite 前端源码与 dist 构建产物（排除 node_modules）
        - 全局把原品牌名替换为中性「内容运营台」
   2. 保留手写文档（SKILL.md / README.md / references/ / assets/screenshots/）。
   3. 打包整个 skill 目录为 dist/wechat-article-studio.zip
@@ -92,6 +93,7 @@ FORBIDDEN_FILES = {"secrets.json"}  # 真实凭据文件名，绝不打包
 TEXT_EXT = {
     ".py", ".js", ".html", ".css", ".json", ".md", ".txt", ".yml",
     ".yaml", ".toml", ".cfg", ".ini", ".example",
+    ".vue", ".ts", ".svg",
 }
 
 
@@ -196,6 +198,41 @@ def _copy_deploy(src_root: str) -> None:
     print("  ✓ deploy/ 同步")
 
 
+def _copy_web(src_root: str) -> None:
+    """同步 Vue3 + Vite 前端：源码 + dist 构建产物，排除 node_modules。
+
+    admin_server 优先 serve web/dist/（Vue3 四入口），dist 缺失才回退 src/web/*.html 旧版。
+    分发包必须带上 dist，否则安装者看到的仍是旧版前端。
+    """
+    src_web = os.path.join(src_root, "web")
+    if not os.path.isdir(src_web):
+        print("  ! 源 web/ 不存在，跳过前端同步")
+        return
+    dst_web = os.path.join(APP_DST, "web")
+    # 先清再拷，避免旧文件残留（如历史 dist 的过期 hash 产物）
+    shutil.rmtree(dst_web, ignore_errors=True)
+    copied = 0
+    for root, dirs, files in os.walk(src_web):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", "__pycache__", ".git")]
+        for f in files:
+            if f.endswith(".pyc") or f == ".DS_Store":
+                continue
+            full = os.path.join(root, f)
+            rel = os.path.relpath(full, src_web)
+            out = os.path.join(dst_web, rel)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            if _is_text(full):
+                with open(full, "r", encoding="utf-8", errors="replace") as fh:
+                    data = fh.read()
+                data = _desensitize_text(data)
+                with open(out, "w", encoding="utf-8") as fh:
+                    fh.write(data)
+            else:
+                shutil.copy2(full, out)
+            copied += 1
+    print(f"  ✓ web/ 同步 {copied} 个文件（Vue3 源码 + dist，已脱敏）")
+
+
 def _privacy_scan() -> None:
     hits = []
     # 业务数据关卡：index.json 必须是空数组，真实文章索引不允许随包分发
@@ -275,6 +312,7 @@ def main() -> None:
     _copy_data(src_root)
     _copy_scripts(src_root)
     _copy_deploy(src_root)
+    _copy_web(src_root)
 
     print("[2/4] 隐私兜底扫描…")
     _privacy_scan()

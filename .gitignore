@@ -11,7 +11,9 @@ secrets.json
 *.log
 
 # Build output (regenerable via scripts/build_skill.py)
-dist/
+# 顶层 dist/ 是 zip 打包产物，不入 git；但 web/dist/ 是前端运行时产物，必须随包分发。
+/dist/
+!assets/app/web/dist/
 
 # OS
 .DS_Store

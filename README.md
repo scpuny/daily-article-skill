@@ -381,9 +381,12 @@ deploy/                           # Docker Compose 部署（服务端）
 assets/app/                       # 脱敏应用包（仅服务端自助部署时用）
 ├── src/app.py                    # 入口：--mode web | mcp-http | mcp | cli
 ├── src/paths.py                  # 路径层（data/ 与 state/ 定位）
-├── src/web/                      # admin_server.py + 三个页面
+├── src/web/                      # admin_server.py + 旧版单文件页面（仅作兜底回退）
 ├── src/core/                     # 登录/发布/统计/策略/质检/主题/台账
 ├── src/mcp/server.py             # 22 个 HTTP MCP 工具（stdio 仅兼容旧客户端）
+├── web/                          # Vue3 + Vite 前端（四入口，源码 + dist 构建产物）
+│   ├── src/                      # .vue 组件与 .ts 引擎
+│   └── dist/                     # 构建产物：admin_server 优先 serve，直接可用
 ├── scripts/                      # make_cover / check_code_spacing（服务端执行）
 └── data/                         # config / themes / index / secrets 模板
 ```
