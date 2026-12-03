@@ -39,6 +39,7 @@ for _p in (_here, os.path.dirname(_here)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 import paths  # noqa: E402
+import article_identity as ident  # noqa: E402  (S2: article_uid + 日期分列)
 
 D = lambda: Path(paths.data_dir())
 S = lambda: Path(paths.state_dir())
@@ -101,6 +102,128 @@ def _save(name, obj):
     p.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+# ---------------------------------------------------------------- 方向 D：发后快照台账
+SNAPSHOT_FILE = "growth_snapshots.jsonl"
+GROWTH_BUCKETS = ("24h", "72h", "7d")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _snapshot_path():
+    return S() / SNAPSHOT_FILE
+
+
+def _read_snapshots():
+    p = _snapshot_path()
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def _write_snapshots(rows):
+    p = _snapshot_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp.%d" % threading.get_ident())
+    tmp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
+                   if rows else "", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _growth_bucket(published, now=None):
+    """按发表日距今取整到 24h/72h/7d；无发表日或未来日期返回空（不臆造桶）。"""
+    pub = str(published or "")[:10]
+    if not _DATE_RE.match(pub):
+        return ""
+    try:
+        d0 = datetime.strptime(pub, "%Y-%m-%d")
+        d1 = now or datetime.now()
+        days = (d1.date() - d0.date()).days
+    except (ValueError, TypeError):
+        return ""
+    if days < 0:
+        return ""
+    if days <= 1:
+        return "24h"
+    if days <= 3:
+        return "72h"
+    return "7d"
+
+
+def capture_growth_snapshot(title, vals, patch, published="", msgid="", source=""):
+    """在既有明细拉取/导入成功后顺带记一条快照——零新增网络请求。
+
+    幂等键 = (title, msgid, bucket)：同一篇同一桶重拉只更新数值与 capturedAt，不新增行。
+    不污染 feedback.jsonl 的 read/share/date/title/ts，快照独立存 state/growth_snapshots.jsonl。
+    """
+    bucket = _growth_bucket(published)
+    if not bucket or not title:
+        return {"ok": False, "reason": "缺发表日或标题，跳过快照", "bucket": bucket}
+    rec_pct = _pnum((vals or {}).get("recommendPct"))
+    if rec_pct is None:
+        rec_pct = _pnum((patch or {}).get("recommendPct"))
+    snap = {
+        "title": str(title),
+        "msgid": str(msgid or ""),
+        "article_uid": ident.resolve_uid({"title": title, "msgid": msgid})[0] or "",
+        "bucket": bucket,
+        "read": _int_or_none((patch or {}).get("detailRead", (vals or {}).get("read"))),
+        "share": _int_or_none((patch or {}).get("detailShare", (vals or {}).get("share"))),
+        "fav": _int_or_none((patch or {}).get("fav")),
+        "like": _int_or_none((patch or {}).get("like")),
+        "recommendPct": rec_pct,
+        "capturedAt": datetime.now().isoformat(timespec="seconds"),
+        "source": str(source or ""),
+    }
+    rows = _read_snapshots()
+    key = (_norm(snap["title"]), snap["msgid"], bucket)
+    idx = next((i for i, r in enumerate(rows)
+                if (_norm(r.get("title")), str(r.get("msgid") or ""), r.get("bucket")) == key), None)
+    if idx is None:
+        rows.append(snap)
+        action = "inserted"
+    else:
+        rows[idx] = {**rows[idx], **snap}       # 同桶 UPSERT，保留首次 capturedAt 语义由本次覆盖
+        action = "updated"
+    _write_snapshots(rows)
+    return {"ok": True, "action": action, "bucket": bucket,
+            "total": len(rows), "article_uid": snap["article_uid"]}
+
+
+def _int_or_none(v):
+    n = _pnum(v)
+    return int(n) if n is not None else None
+
+
+def growth_snapshot_summary():
+    """只读：发后增速聚合，供大屏「传播表现」卡使用；样本不足不伪造。"""
+    rows = _read_snapshots()
+    by_article = {}
+    for r in rows:
+        k = (str(r.get("article_uid") or ""), _norm(r.get("title")))
+        by_article.setdefault(k, {})[r.get("bucket")] = r
+    growth = []
+    for (uid, _t), buckets in by_article.items():
+        early, late = buckets.get("24h"), buckets.get("72h")
+        if not early or not late:
+            continue
+        r0, r1 = _pnum(early.get("read")) or 0, _pnum(late.get("read")) or 0
+        growth.append({"article_uid": uid, "title": late.get("title") or early.get("title"),
+                       "read24h": int(r0), "read72h": int(r1),
+                       "delta": int(r1 - r0),
+                       "pct": round((r1 - r0) / r0 * 100, 1) if r0 > 0 else None})
+    growth.sort(key=lambda x: -(x["pct"] if x["pct"] is not None else -1))
+    cov = {b: sum(1 for r in rows if r.get("bucket") == b) for b in GROWTH_BUCKETS}
+    return {"ok": True, "total": len(rows), "coverage": cov,
+            "growth": growth[:5], "hasGrowth": len(growth) > 0}
+
+
 # ---------------------------------------------------------------- 写入侧（Agent 调用）
 FEATURE_FIELDS = {"articleId", "date", "title", "pillar", "titlePattern",
                   "hookType", "wordCount", "codeBlocks", "strategyVersion", "hypothesis"}
@@ -121,8 +244,18 @@ def record_features(rec):
     # 同时落一个稳定标题键，配对时优先用它，台账才不会因列表重排而串味。
     rec = dict(rec)
     rec.setdefault("articleKey", _norm(rec.get("title")))
+    # S2：跨文件关联只认 article_uid。显式传入优先，否则按标题/msgid 唯一命中解析；
+    # 配不上标 orphan，不臆造主键。日期按语义分列：date=写作日，发表日留待 feedback。
+    uid, how = ident.resolve_uid(rec)
+    rec["article_uid"] = uid
+    rec["uidSource"] = how
+    if not uid:
+        rec["orphan_uid"] = True
+    wd, _pd = ident.dates_for(rec, "log")
+    rec["write_date"] = str(rec.get("write_date") or wd)
     _append("strategy_log.jsonl", rec)
     return {"ok": True, "articleId": rec["articleId"],
+            "article_uid": uid, "uidSource": how,
             "strategyVersion": rec["strategyVersion"]}
 
 
@@ -335,6 +468,8 @@ def absorb_rows(rows):
     返回 added / updated / skipped / regressions，写盘后顺便对齐 KPI 快照。
     """
     fb = _jsonl("feedback.jsonl")
+    # S2：一次性构建身份索引，所有新增行共用（避免每行重读磁盘）
+    idx_ident = ident.build_identity()
     by_key, by_title = {}, {}
     for i, x in enumerate(fb):
         k = (str(x.get("date") or ""), _norm(x.get("title")))
@@ -370,6 +505,15 @@ def absorb_rows(rows):
             if r.get("msgid"):
                 rec["msgid"] = r["msgid"]
                 rec["url"] = r.get("url") or ""
+            # S2：feedback 的 date 是发表日，写作日查 index 补齐
+            uid, how = ident.resolve_uid(rec, idx_ident)
+            rec["article_uid"] = uid
+            rec["uidSource"] = how
+            if not uid:
+                rec["orphan_uid"] = True
+            _wd, pd = ident.dates_for(rec, "feedback")
+            rec["publish_date"] = pd
+            rec["write_date"] = ident.index_write_date(uid, idx_ident) if uid else ""
             fb.append(rec)
             by_key[dkey] = len(fb) - 1
             by_title.setdefault(tkey, []).append(len(fb) - 1)
@@ -402,6 +546,17 @@ def absorb_rows(rows):
             if not cur.get(k) and r.get(k):
                 cur[k] = r[k]
                 dirty = True
+        # S2：老行只补空，不覆盖已有 uid / 日期列
+        if not cur.get("article_uid"):
+            uid, how = ident.resolve_uid(cur, idx_ident)
+            if uid:
+                cur["article_uid"] = uid
+                cur["uidSource"] = "backfill:" + how
+                cur["write_date"] = ident.index_write_date(uid, idx_ident)
+                dirty = True
+        if not cur.get("publish_date"):
+            cur["publish_date"] = str(cur.get("date") or "")[:10]
+            dirty = True
         if dirty:
             updated += 1
         else:
@@ -860,9 +1015,16 @@ def absorb_single_detail(text, filename=""):
     changed, wrote = _apply_detail_patch(rows, r, patch)
     synced = _sync_stats_cache_interaction()
     detail = sync_detail_source(r.get("title"), filename)
+    # 方向 D：拉/导明细成功后顺带记发后快照（零新增网络请求），失败不影响主流程
+    try:
+        snap = capture_growth_snapshot(r.get("title"), vals, patch,
+                                       published=r.get("publish_date") or r.get("date"),
+                                       msgid=r.get("msgid"), source=filename)
+    except Exception:
+        snap = {"ok": False, "reason": "快照写入异常（不影响明细导入）"}
     base = {"ok": True, "matched": 1, "title": r.get("title"),
             "fields": _detail_fields(patch), "statsSynced": synced,
-            "detailIndex": detail}
+            "detailIndex": detail, "growthSnapshot": snap}
     if not changed:
         return {**base, "updated": 0, "idempotent": True, "metaUpdated": wrote,
                 "reason": "数据已是最新，无需重复写入"}
@@ -940,6 +1102,7 @@ def sync_msgids(rows=None):
     items = doc["items"]
     added, patched = 0, 0
     fb_rows = _jsonl("feedback.jsonl")
+    idx_ident = ident.build_identity()   # S2：一次构建，供条目与 feedback 共用
     for r in rows or []:
         if not isinstance(r, dict) or not r.get("title"):
             continue
@@ -955,6 +1118,15 @@ def sync_msgids(rows=None):
         cur.setdefault("detailFrom", "")
         cur.setdefault("lastError", "")
         cur.setdefault("lastFetchedAt", "")
+        # S2：detail_index 的 date 是发表日；uid 经标题/msgid 唯一命中解析
+        if not cur.get("article_uid"):
+            uid, how = ident.resolve_uid(cur, idx_ident)
+            if uid:
+                cur["article_uid"] = uid
+                cur["uidSource"] = "sync_msgids:" + how
+                cur["write_date"] = ident.index_write_date(uid, idx_ident)
+        if not cur.get("publish_date"):
+            cur["publish_date"] = str(cur.get("date") or "")[:10]
         if mid not in items:
             added += 1
         items[mid] = cur
@@ -967,6 +1139,12 @@ def sync_msgids(rows=None):
             if x.get("msgid") != mid or not x.get("url"):
                 x["msgid"] = mid
                 x["url"] = cur.get("url", "")
+                patched += 1
+            if not x.get("article_uid") and cur.get("article_uid"):
+                x["article_uid"] = cur["article_uid"]
+                x["uidSource"] = "msgid_bridge"
+                x["write_date"] = cur.get("write_date") or ""
+                x["publish_date"] = cur.get("publish_date") or str(x.get("date") or "")[:10]
                 patched += 1
     if added or patched:
         if patched:
@@ -1112,9 +1290,18 @@ def absorb_single_values(vals, title, date_str="", source="batch", text=""):
     changed, wrote = _apply_detail_patch(rows, r, patch)
     synced = _sync_stats_cache_interaction()
     detail = sync_detail_source(r.get("title"), source)
+    # 方向 D：拉明细成功后顺带记发后快照（零新增网络请求），失败不影响主流程。
+    # 发表日优先用入参 date_str（detail_index 的真实发表日），再退回 feedback 分列/原始 date。
+    try:
+        snap = capture_growth_snapshot(
+            r.get("title"), vals, patch,
+            published=date_str or r.get("publish_date") or r.get("date"),
+            msgid=r.get("msgid"), source=source)
+    except Exception:
+        snap = {"ok": False, "reason": "快照写入异常（不影响明细拉取）"}
     base = {"ok": True, "matched": 1, "title": r.get("title"),
             "fields": _detail_fields(patch), "statsSynced": synced,
-            "detailIndex": detail}
+            "detailIndex": detail, "growthSnapshot": snap}
     if not changed:
         return {**base, "updated": 0, "idempotent": True, "metaUpdated": wrote,
                 "reason": "数据已是最新，无需重复写入"}
@@ -1468,6 +1655,90 @@ PRIOR_CONSTRAINTS = [
 # 垂直主线硬约束（不随数据波动，每轮必带）：账号只做「后端工程化 · 可复用架构方案」，
 # 支柱轮转只在这条主线内做；配比 60% 架构封装 / 20% AI 工程化 / 20% 排错或语言特性。
 # 素材三档：现成项目 / 为文章现写的最小 demo / 框架源码复刻，不要求每篇搭项目。
+def channel_attribution(samples):
+    """方向 A：渠道归因——按标题句式/支柱聚合公域流量占比，取相对基线的偏离。
+
+    口径（不做绝对判断）：
+      - 每篇的 recommendPct / searchPct 从 channels 里取「推荐」「搜一搜」除以该篇渠道总量；
+        若 channels 缺失则退回 metrics.recommendPct（只有推荐，搜一搜记 0）。
+      - 按 titlePattern / pillar 分组求均值；基线取全样本中位数，避免被单篇爆款拉偏。
+      - 样本 <8 只给观察项（不下硬约束），与 confidence 阈值一致。
+      - 只读、不写盘；不改 scoreDef、不改任何历史得分。
+    返回结构可直接写进 writing_strategy.json 的 channelAttribution 字段。
+    """
+    import statistics as _st
+    rows = [s for s in (samples or []) if isinstance(s, dict)]
+    valid = []
+    for s in rows:
+        ch = s.get("channels")
+        rec = s.get("metrics") or {}
+        if isinstance(ch, dict) and ch:
+            tot = sum((_pnum(v) or 0) for v in ch.values())
+            rec_pct = ((_pnum(ch.get("推荐")) or 0) / tot * 100) if tot > 0 else 0.0
+            sea_pct = ((_pnum(ch.get("搜一搜")) or 0) / tot * 100) if tot > 0 else 0.0
+        else:
+            rec_pct = _pnum(rec.get("recommendPct")) or 0.0
+            sea_pct = 0.0
+        valid.append({**s, "_recPct": rec_pct, "_seaPct": sea_pct})
+    if not valid:
+        return {"basis": "0 篇带渠道数据的样本", "byTitlePattern": {}, "byPillar": {},
+                "observations": [], "confidence": "cold", "n": 0}
+
+    def median_of(key):
+        vals = [r["_" + key] for r in valid if r["_" + key] is not None]
+        return round(_st.median(vals), 1) if vals else 0.0
+
+    med_rec, med_sea = median_of("recPct"), median_of("seaPct")
+
+    def aggregate(dim):
+        groups = {}
+        for r in valid:
+            k = str(r.get(dim) or "").strip()
+            if not k:
+                continue
+            groups.setdefault(k, []).append(r)
+        out = {}
+        for k, rs in groups.items():
+            rec = round(_st.mean([x["_recPct"] for x in rs]), 1)
+            sea = round(_st.mean([x["_seaPct"] for x in rs]), 1)
+            out[k] = {"recommendPct": rec, "searchPct": sea, "n": len(rs),
+                      "recommendLift": round(rec / med_rec, 2) if med_rec else None,
+                      "searchLift": round(sea / med_sea, 2) if med_sea else None}
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]["recommendPct"]))
+
+    by_tp, by_p = aggregate("titlePattern"), aggregate("pillar")
+    n = len(valid)
+    observations = []
+    # 只报「组样本 >=3 且相对中位数偏离 >=1.5 倍」的方向性洞察，避免小样本臆断
+    for label, groups, key in (("标题句式", by_tp, "recommendPct"),
+                               ("支柱", by_p, "recommendPct")):
+        for k, v in groups.items():
+            if v["n"] >= 3 and v[key] >= max(8.0, med_rec * 1.5):
+                observations.append(
+                    f"{label}「{k}」的推荐流量占比 {v[key]}%（基线中位 {med_rec}%，"
+                    f"n={v['n']}，约 {v['recommendLift']} 倍）")
+    observations = observations[:4]
+    return {"basis": f"{n} 篇带渠道数据的样本", "n": n,
+            "medianRecommendPct": med_rec, "medianSearchPct": med_sea,
+            "byTitlePattern": by_tp, "byPillar": by_p,
+            "observations": observations,
+            "confidence": "cold" if n < 8 else ("warm" if n < 20 else "strong")}
+
+
+def _channel_constraints(attr, n):
+    """把渠道归因转成 1~2 条约束；n<8 只给观察项，不下硬指令。"""
+    if not attr or not attr.get("n"):
+        return []
+    obs = attr.get("observations") or []
+    if not obs:
+        return []
+    if n < 8:
+        return ["渠道观察项（样本不足，仅记录不下硬结论）：" + "；".join(obs[:2]) + "。"]
+    top = obs[0]
+    return [f"渠道归因（硬约束）：{top}；本轮标题/选题优先复用该句式或支柱，"
+            "但须同时满足主线配比与「禁止连续两篇同句式」规则。"]
+
+
 MAINLINE_CONSTRAINTS = [
     "垂直主线（硬约束）：本账号只写「后端工程化 · 可复用的架构方案」，读者记住的是「看完能抄走一套生产级封装」；禁止跨 7 个方向跳跃选题。",
     "配比（硬约束）：每 5 篇约 3 篇架构封装（A）/ 1 篇 AI 工程化（B）/ 1 篇排错或语言特性（C+D）；支柱轮转只在这条主线内进行，不得连续三篇同支柱。",
@@ -1477,7 +1748,7 @@ MAINLINE_CONSTRAINTS = [
 ]
 
 
-def _constraints(own, ext, n, confidence, samples):
+def _constraints(own, ext, n, confidence, samples, channel=None):
     # 垂直主线是硬约束，每轮必带、不随样本波动；排在统计推断之前。
     out = list(MAINLINE_CONSTRAINTS)
     out.append("本轮选题/标题/开头优先复用下列高权重句式；禁止连续两篇使用同一 titlePattern；"
@@ -1517,6 +1788,7 @@ def _constraints(own, ext, n, confidence, samples):
         out.append(f"自有样本仅 {n} 篇，不做统计推断；本轮按外部信号 + 下列冷启动基线 + 第 5 节反 AI 规则执行，"
                    "并把本轮假设写进 wb_record_features 以便日后验证。")
         out.extend(PRIOR_CONSTRAINTS)
+    out.extend(_channel_constraints(channel, n))
     out.append("黏性优先：正文给可复用结论/开放问题，避免口号式收尾；指标以分享、收藏为准，不追绝对阅读量。")
     return out
 
@@ -1549,14 +1821,15 @@ def build(download_dir=None, do_ingest=True, write=True):
     if n_bf:
         insights.append(f"其中 {n_bf} 篇特征为历史规则化回填（非实验台账），权重仅作参考。")
 
-    constraints = _constraints(own, ext, n, confidence, samples)
+    channel = channel_attribution(samples)
+    constraints = _constraints(own, ext, n, confidence, samples, channel=channel)
     out = {
         "version": datetime.now().strftime("%Y%m%d-%H%M"),
         "builtAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "sampleSize": n, "confidence": confidence,
         "scoreDef": "log1p(read/√发表天数)×(1+0.6×(3×分享+2×收藏+2×在看)/√read)",
         "ingest": ing,
-        "own": own, "external": ext,
+        "own": own, "external": ext, "channelAttribution": channel,
         "coverage": {k: len([s for s in samples if s.get(k)]) for k in
                      ("pillar", "titlePattern", "hookType")},
         "constraints": constraints,
@@ -1570,7 +1843,8 @@ def build(download_dir=None, do_ingest=True, write=True):
             "version": out["version"], "builtAt": out["builtAt"],
             "sampleSize": n, "confidence": confidence,
             "constraints": _constraint_meta(constraints),
-            "own": own, "external": ext, "coverage": out["coverage"],
+            "own": own, "external": ext, "channelAttribution": channel,
+            "coverage": out["coverage"],
             "scoreDef": out["scoreDef"], "insights": insights,
         })
         # 仅在真实样本充足时提炼候选已验证规则（幂等，不覆盖既有 writing_strategy.json）
@@ -1596,7 +1870,7 @@ def refresh_strategy_snapshot():
     cur = build(do_ingest=False, write=False)
     out = dict(st)
     for k in ("sampleSize", "confidence", "scoreDef", "own", "external",
-              "coverage", "constraints", "constraintMeta", "insights"):
+              "channelAttribution", "coverage", "constraints", "constraintMeta", "insights"):
         out[k] = cur[k]
     out["dataSyncedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     _save("writing_strategy.json", out)
@@ -1795,6 +2069,8 @@ def _samples():
 
 def _constraint_type(text):
     t = text or ""
+    if "渠道归因" in t or "渠道观察项" in t:
+        return "渠道归因"
     if "冷启动基线" in t:
         return "基线"
     if "标题" in t or "句式" in t:

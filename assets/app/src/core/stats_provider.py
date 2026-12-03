@@ -320,6 +320,24 @@ def _md_stats(rel):
     return cn + en, code
 
 
+def _norm_tags(raw):
+    """把 index 条目的 tags 归一成字符串列表。
+
+    历史数据里 tags 可能被存成 [{"name": ...}] 对象列表（早期归档口径），
+    直接喂 Counter/前端会 unhashable dict 或显示 {object Object}。这里统一：
+    dict 取 name/label/value，非字符串元素丢弃。返回纯 str 列表。
+    """
+    out = []
+    for t in (raw or []):
+        if isinstance(t, dict):
+            v = t.get("name") or t.get("label") or t.get("value")
+            if isinstance(v, str) and v.strip():
+                out.append(v.strip())
+        elif isinstance(t, str) and t.strip():
+            out.append(t.strip())
+    return out
+
+
 def local_metrics():
     index = _read_json(paths.index(), [])
     series = _read_json(paths.series(), {})
@@ -329,7 +347,7 @@ def local_metrics():
         items.append({
             "date": a.get("date", ""),
             "title": a.get("title", ""),
-            "tags": a.get("tags") or [],
+            "tags": _norm_tags(a.get("tags")),
             "words": words,
             "codeBlocks": code,
             "hasCover": bool(a.get("cover")),

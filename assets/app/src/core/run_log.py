@@ -13,6 +13,7 @@ import glob
 import json
 import os
 import sys
+import threading
 from datetime import datetime
 
 # --- 可移植引导：向上定位 src/ ---
@@ -30,9 +31,14 @@ for _p in (_d, _os.path.dirname(_os.path.abspath(__file__))):
     if _p not in _sys.path:
         _sys.path.insert(0, _p)
 import paths
+import article_identity as ident
 
 FIELDS = ("topic", "pillar", "theme", "title", "words", "images",
-          "lint", "media_id", "durationSec", "error", "articleId")
+          "lint", "media_id", "durationSec", "error", "articleId",
+          "article_uid", "write_date", "publish_date", "uidSource")
+
+# 读-改-写（读当天数组→append→写回）必须串行，否则并发写同一天台账互相覆盖。
+_RUN_LOCK = threading.Lock()
 
 
 def write_run(record):
@@ -42,13 +48,35 @@ def write_run(record):
     now = datetime.now()
     item = {k: record.get(k) for k in FIELDS if record.get(k) is not None}
     item["ts"] = record.get("ts") or now.strftime("%Y-%m-%dT%H:%M:%S")
-    item["date"] = item["ts"][:10]
+    item["date"] = item["ts"][:10]          # 运行日，既非写作日也非发表日
     item["runId"] = record.get("runId") or now.strftime("%Y%m%d-%H%M%S-%f")[:21]
+    # S2：运行台账也必须带 article_uid。显式传入优先，否则按标题/msgid 唯一命中解析。
+    uid, how = ident.resolve_uid(record)
+    if not uid and item.get("articleId") is not None:
+        # articleId 仅作最后线索：用 index 位置取标题再解析，不直接当主键
+        idx = paths.read_json(paths.index(), []) or []
+        try:
+            pos = int(item["articleId"])
+            if 0 <= pos < len(idx):
+                uid, how = ident.resolve_uid(idx[pos])
+        except (TypeError, ValueError):
+            pass
+    item["article_uid"] = uid
+    item["uidSource"] = how
+    if uid:
+        item["write_date"] = str(record.get("write_date") or
+                                 ident.index_write_date(uid))[:10]
+        item["publish_date"] = str(record.get("publish_date") or
+                                   ident.index_publish_date(uid))[:10]
+    else:
+        item["write_date"] = str(record.get("write_date") or "")
+        item["publish_date"] = str(record.get("publish_date") or "")
     os.makedirs(paths.runs_dir(), exist_ok=True)
     p = os.path.join(paths.runs_dir(), item["date"] + ".json")
-    items = paths.read_json(p, []) or []
-    items.append(item)
-    paths.write_json(p, items)
+    with _RUN_LOCK:                       # 串行化读-改-写，保住并发追加的每一条
+        items = paths.read_json(p, []) or []
+        items.append(item)
+        paths.write_json(p, items)
     return item, p
 
 

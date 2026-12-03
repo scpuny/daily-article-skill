@@ -52,6 +52,8 @@ for _p in (_d, _os.path.dirname(_os.path.abspath(__file__))):
     if _p not in _sys.path:
         _sys.path.insert(0, _p)
 import paths
+paths.bootstrap()
+import config_contract
 
 # core/ 里的确定性模块（含写作策略引擎）在任何入口下都可 import
 _CORE = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core"))
@@ -80,11 +82,37 @@ def _json(obj):
 # ---------------------------------------------------------------- 工具实现
 def t_get_config(a):
     cfg = paths.load_config()
-    if cfg.get("appSecret"):
-        cfg["appSecret"] = str(cfg["appSecret"])[:6] + "***"
-    cfg["_paths"] = {"home": paths.home(), "data": paths.data_dir(),
-                     "state": paths.state_dir(), "content": paths.content_dir()}
-    return {"ok": True, "config": cfg}
+    view = config_contract.mask_secrets(cfg)
+    view["_paths"] = {"home": paths.home(), "data": paths.data_dir(),
+                      "state": paths.state_dir(), "content": paths.content_dir()}
+    view["_contract"] = config_contract.public()
+    return {"ok": True, "config": view}
+
+
+def t_save_config(a):
+    """远程写配置：白名单 + 派生字段保护 + 脱敏占位保留。
+
+    仅开放契约中 status != derived 的键；凭据经 paths.save_config 分离到
+    secrets.json。前端传来的掩码值（****）不会覆盖真实凭据。
+    """
+    incoming = a.get("config") if isinstance(a.get("config"), dict) else a
+    cur = paths.load_config()
+    writable = set(config_contract.writable_keys())
+    changed = []
+    for k in writable:
+        if k not in incoming:
+            continue
+        v = incoming[k]
+        if k in ("appId", "appSecret") and isinstance(v, str) and v and set(v[4:]) <= {"*"}:
+            continue  # 脱敏占位，保留原值
+        if cur.get(k) != v:
+            cur[k] = v
+            changed.append(k)
+    if "themeName" in incoming:
+        pass  # 派生字段，忽略
+    paths.save_config(cur)   # 凭据分离到 secrets.json
+    return {"ok": True, "changed": changed,
+            "config": config_contract.mask_secrets(paths.load_config())}
 
 
 def _article_brief(i, art):
@@ -253,21 +281,29 @@ def t_publish_article(a):
             title_override=a.get("title"), dry_run=dry, out=out)
     except Exception as e:
         run_log.write_run({"pillar": a.get("pillar"), "title": art.get("title"),
+                           "article_uid": art.get("uid") or "",
                            "lint": {"ok": lint["ok"], "score": lint["score"]},
                            "error": str(e)})
         return {"ok": False, "error": str(e), "lint": lint}
     if dry:
         return {"ok": True, "dryRun": True, **res, "lint": lint}
+    published_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     art["publish"] = {"target": "wechat",
                       "account": paths.load_config().get("author", "内容运营台"),
                       "media_id": res.get("media_id"),
-                      "publishedAt": datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}
+                      "publishedAt": published_at}
+    # S2：发表日与写作日分列，publishedAt 日切片
+    art["write_date"] = str(art.get("write_date") or art.get("date") or "")[:10]
+    art["publish_date"] = published_at[:10]
     art["quality"] = {k: lint[k] for k in ("ok", "score", "errors", "warnings", "checkedAt")}
     idx[aid] = art
     paths.write_json(paths.index(), idx)
     item, p = run_log.write_run({
         "pillar": a.get("pillar"), "theme": theme_manager.load()["active"],
         "title": art.get("title"), "articleId": aid,
+        "article_uid": art.get("uid") or "",
+        "write_date": art.get("write_date") or "",
+        "publish_date": art.get("publish_date") or "",
         "lint": {"ok": lint["ok"], "score": lint["score"]},
         "media_id": res.get("media_id")})
     return {"ok": True, **res, "articleId": aid, "lint": lint,
@@ -333,6 +369,29 @@ _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 _KINDS = ("分层", "漏斗", "状态机", "环形", "路径", "网格")
+_UID_SUFFIX_RE = re.compile(r"-(v\d+|final|draft|backup)$")
+
+
+def article_uid_from(date, html_rel):
+    """文章稳定主键 article_uid = YYYY-MM-DD-slug。
+
+    取自 html 路径去目录/扩展名，slug 剥掉 -vN/-final/-draft/-backup 版本后缀，
+    因此同一篇反复归档（版本迭代）主键不变；不随标题、index 位置、发布状态变化。
+    返回空串表示无法生成（调用方需标记 orphan，不得臆造）。
+    """
+    stem = os.path.basename(str(html_rel or "")).rsplit(".", 1)[0]
+    if not stem:
+        return ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})-(.*)$", stem)
+    d, slug = (m.group(1), m.group(2)) if m else ("", stem)
+    if date and _DATE_RE.match(str(date)):
+        d = str(date)
+        if stem.startswith(d + "-"):
+            slug = stem[len(d) + 1:]
+    slug = _UID_SUFFIX_RE.sub("", slug)
+    if not _DATE_RE.match(d) or not slug or not _SLUG_RE.match(slug):
+        return ""
+    return f"{d}-{slug}"
 
 
 def _safe_content_path(rel, suffix=None):
@@ -427,6 +486,9 @@ def t_archive_article(a):
         return {"ok": False, "error": "需要 date=YYYY-MM-DD 与合法 slug"}
     stem, group = f"{date}-{slug}", date[:7]
     html_rel, md_rel = f"{group}/{stem}.html", f"{group}/{stem}.md"
+    uid = article_uid_from(date, html_rel)
+    if not uid:
+        return {"ok": False, "error": "无法生成 article_uid（date/slug 非法）"}
     texts = {}
     if a.get("htmlText"):
         texts[html_rel] = str(a["htmlText"])
@@ -454,18 +516,271 @@ def t_archive_article(a):
            "summary": str(a.get("summary") or ""), "tags": a.get("tags") or [],
            "html": html_rel, "md": md_rel if md_rel in texts else None,
            "cover": str(cover) if cover else None,
-           "publish": None, "quality": None}
+           "publish": None, "quality": None, "uid": uid,
+           # S2：写作日即 date；发表日发表后填，写作期不臆造
+           "write_date": date, "publish_date": None}
     idx = paths.read_json(paths.index(), [])
-    idx.insert(0, rec)
+    # 唯一键 = 同 date + 归一 slug 核心（去掉 -vN/-final/-draft/-backup 版本后缀）。
+    # 同一篇（含带版本后缀的重复归档）再次归档时原地更新既有记录，不再新增，
+    # 避免 index 出现多条同主题重复卡片（agent 生成时常带 v3/v4/final 后缀绕过精确 html 匹配）。
+    # 保留既有 publish.media_id / quality（历史发布与质检结果不丢），
+    # 仅刷新正文相关字段（title/subtitle/summary/tags/cover + html/md 指向本次写入的新文件）。
+    import re as _re
+    def _core(slug: str) -> str:
+        return _re.sub(r"-(v\d+|final|draft|backup)$", "", slug)
+    cslug = _core(slug)
+    # 全局唯一校验：uid 被「另一篇」（date 或 slug 核心不同）占用时阻断。
+    # 版本后缀归档归一后 uid 相同、且属同一篇 → 放行走 updated 分支，不误判为冲突。
+    clash = next((e for e in idx if e.get("uid") == uid), None)
+    if clash is not None:
+        cdate = str(clash.get("date") or "")
+        ch = str(clash.get("html") or "")
+        cstem = os.path.basename(ch).rsplit(".", 1)[0]
+        cslug_part = cstem.split("-", 3)[-1] if cstem.count("-") >= 3 else cstem
+        same_article = (cdate == date and _core(cslug_part) == cslug)
+        if not same_article:
+            return {"ok": False, "error": f"article_uid 已属于另一篇: {uid}",
+                    "clashTitle": clash.get("title")}
+    def _match(rel: str) -> bool:
+        if not rel:
+            return False
+        # rel = <YYYY-MM>/<YYYY-MM-DD>-<slug>.html → 取日期后的 slug 本体再剥版本后缀
+        base = (rel.split("/") or [""])[-1].split(".")[0]   # 2026-11-27-deadline-budget-propagation-v4
+        slug_part = base.split("-", 3)[-1] if base.count("-") >= 3 else base  # 去掉 YYYY-MM-DD 前缀
+        slug_part = _re.sub(r"-(v\d+|final|draft|backup)$", "", slug_part)
+        return slug_part == cslug
+    existing = next((i for i, e in enumerate(idx)
+                     if str(e.get("date") or "") == date and _match(str(e.get("html") or ""))), None)
+    if existing is not None:
+        e = idx[existing]
+        e["uid"] = uid
+        e["write_date"] = e.get("write_date") or date
+        e["title"] = str(a.get("title") or e.get("title") or "")
+        e["subtitle"] = str(a.get("subtitle") or e.get("subtitle") or "")
+        e["summary"] = str(a.get("summary") or e.get("summary") or "")
+        e["tags"] = a.get("tags") or e.get("tags") or []
+        e["cover"] = str(cover) if cover else e.get("cover")
+        e["html"] = html_rel
+        if md_rel in texts:
+            e["md"] = md_rel
+        idx.pop(existing)      # 移除旧位，避免同主题留两条
+        idx.insert(0, e)       # 刷新到最前（最新）
+        action = "updated"
+    else:
+        idx.insert(0, rec)
+        action = "inserted"
     paths.write_json(paths.index(), idx)
-    return {"ok": True, "articleId": 0, "article": rec,
+    return {"ok": True, "articleId": 0, "action": action, "article": idx[0],
+            "uid": uid,
             "paths": {"html": os.path.join(target, html_rel),
                       "md": os.path.join(target, md_rel) if md_rel in texts else None},
             "note": "已写入远程服务端；本机无需任何 articles/ 文件"}
 
 
+def t_backfill_uid(a):
+    """存量回填 article_uid（幂等）：仅补缺失项，不覆盖已有 uid。
+
+    - 按每条记录的 html 路径生成 uid（版本后缀已归一）。
+    - 已有合法 uid 且不与他人冲突 → 保留。
+    - 无法生成（html 缺失/非法）→ 收集到 orphan 列表、不写 uid 字段，不臆造。
+    - 生成后发现重复 → 全部回滚不写盘，返回冲突明细。
+    - dryRun=true 只预演不写盘。
+    """
+    idx = paths.read_json(paths.index(), [])
+    dry = bool(a.get("dryRun"))
+    filled, kept, orphan = 0, 0, []
+    for e in idx:
+        cur = str(e.get("uid") or "")
+        if cur:
+            kept += 1
+            continue
+        uid = article_uid_from(e.get("date"), e.get("html"))
+        if not uid:
+            orphan.append({"title": e.get("title"), "html": e.get("html")})
+            continue
+        e["uid"] = uid
+        filled += 1
+    seen, dup = {}, []
+    for e in idx:
+        u = str(e.get("uid") or "")
+        if not u:
+            continue
+        if u in seen:
+            dup.append({"uid": u, "titles": [seen[u], e.get("title")]})
+        else:
+            seen[u] = e.get("title")
+    result = {"ok": not dup, "dryRun": dry, "total": len(idx), "filled": filled,
+              "kept": kept, "orphan": orphan, "duplicate": dup,
+              "unique": len(seen)}
+    if dry or dup:
+        if dup:
+            result["error"] = "检测到重复 uid，已回滚未写盘"
+        return result
+    paths.write_json(paths.index(), idx)
+    result["path"] = paths.index()
+    return result
+
+
+def t_backfill_identity(a):
+    """S2 存量回填：四类写入侧（feedback / strategy_log / detail_index / runs）
+    一次性补 article_uid 与 write_date / publish_date 分列，幂等、不覆盖已有值。
+
+    - 只补空字段；uid 按 index.json 唯一真源解析，0/多命中记 orphan 不臆造。
+    - feedback 的 date=发表日、strategy_log 的 date=写作日，各自分列不复用。
+    - runs 的 date=运行日，write/publish 两列均查 index 补齐。
+    - dryRun=true 只预演；任何文件写失败立即整批报 error（各文件已写的不回滚文件，
+      但每张表独立原子替换，不会写坏半条记录）。
+    """
+    import article_identity as ai
+    dry = bool(a.get("dryRun"))
+    ident = ai.build_identity()
+    stat = {"feedback": {"filled": 0, "orphan": 0},
+            "strategy_log": {"filled": 0, "orphan": 0},
+            "detail_index": {"filled": 0, "orphan": 0},
+            "runs": {"filled": 0, "orphan": 0}}
+    written = []
+    orphans = []
+
+    def _fill(rows, kind, label):
+        for r in rows:
+            uid = str(r.get("article_uid") or "")
+            if not uid:
+                uid, how = ai.resolve_uid(r, ident)
+                if uid:
+                    r["article_uid"] = uid
+                    r["uidSource"] = "backfill:" + how
+                    stat[label]["filled"] += 1
+                else:
+                    r["orphan_uid"] = True
+                    stat[label]["orphan"] += 1
+                    orphans.append({"source": label, "title": r.get("title") or r.get("topic")})
+                    continue
+            wd, pd = ai.dates_for(r, kind)
+            if not r.get("write_date"):
+                # feedback / detail 的写作日、log 的发表日、run 的两列都查 index
+                if kind == "feedback" or kind == "detail":
+                    wd = ai.index_write_date(uid, ident)
+                elif kind == "log":
+                    pd = ai.feedback_publish_date(uid, ident)
+                elif kind == "run":
+                    wd = ai.index_write_date(uid, ident)
+                    pd = ai.feedback_publish_date(uid, ident) or ai.index_publish_date(uid, ident)
+                r["write_date"] = str(wd or "")
+                r["publish_date"] = str(pd or "")
+
+    # 1) feedback.jsonl
+    fb_path = os.path.join(paths.data_dir(), "feedback.jsonl")
+    if os.path.exists(fb_path):
+        rows = []
+        with open(fb_path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        rows.append({})
+        _fill(rows, "feedback", "feedback")
+        if not dry:
+            with open(fb_path, "w", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            written.append("feedback.jsonl")
+
+    # 2) strategy_log.jsonl
+    sl_path = os.path.join(paths.data_dir(), "strategy_log.jsonl")
+    if os.path.exists(sl_path):
+        rows = []
+        with open(sl_path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        rows.append({})
+        _fill(rows, "log", "strategy_log")
+        if not dry:
+            with open(sl_path, "w", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            written.append("strategy_log.jsonl")
+
+    # 3) detail_index.json（按 msgid 索引的 dict）
+    di_path = os.path.join(paths.state_dir(), "detail_index.json")
+    doc = paths.read_json(di_path, {"items": {}}) or {"items": {}}
+    items = doc.get("items") or {}
+    if items:
+        _fill(list(items.values()), "detail", "detail_index")
+        if not dry:
+            doc["items"] = items
+            paths.write_json(di_path, doc)
+            written.append("detail_index.json")
+
+    # 4) state/runs/*.json（list per file）
+    run_files = sorted(__import__("glob").glob(os.path.join(paths.runs_dir(), "*.json")))
+    for p in run_files:
+        rows = paths.read_json(p, []) or []
+        if not isinstance(rows, list):
+            continue
+        _fill(rows, "run", "runs")
+        if not dry:
+            paths.write_json(p, rows)
+            written.append(os.path.basename(p))
+
+    result = {"ok": True, "dryRun": dry, "stat": stat,
+              "orphanCount": len(orphans), "orphans": orphans[:20],
+              "written": written, "indexUidCount": len(ident["uids"])}
+    return result
+
+
+def t_export_sqlite(a):
+    """S3：把全部 json/jsonl 导出为 SQLite 只读投影，返回各表行数与源文件对齐校验。"""
+    import export_sqlite
+    return export_sqlite.export(dry_run=bool(a.get("dryRun")))
+
+
+def t_join_coverage(a):
+    """只读校验：四类写入侧的 article_uid 覆盖率与日期分列完整度。"""
+    import article_identity as ai
+    ident = ai.build_identity()
+    out = {"index": {"total": len(ident["index"]),
+                     "withUid": len(ident["uids"]),
+                     "withWriteDate": sum(1 for e in ident["index"]
+                                          if e.get("write_date") or e.get("date"))}}
+
+    def _scan(name, rows):
+        out[name] = {"total": len(rows),
+                     "withUid": sum(1 for r in rows if r.get("article_uid")),
+                     "uidInIndex": sum(1 for r in rows
+                                       if r.get("article_uid") in ident["uids"]),
+                     "withWriteDate": sum(1 for r in rows if r.get("write_date")),
+                     "withPublishDate": sum(1 for r in rows if r.get("publish_date")),
+                     "orphan": sum(1 for r in rows if r.get("orphan_uid"))}
+
+    for name, fn in (("feedback", lambda: [json.loads(l) for l in
+                      open(os.path.join(paths.data_dir(), "feedback.jsonl"), encoding="utf-8")
+                      if l.strip()] if os.path.exists(os.path.join(paths.data_dir(), "feedback.jsonl")) else []),
+                     ("strategy_log", lambda: [json.loads(l) for l in
+                      open(os.path.join(paths.data_dir(), "strategy_log.jsonl"), encoding="utf-8")
+                      if l.strip()] if os.path.exists(os.path.join(paths.data_dir(), "strategy_log.jsonl")) else [])):
+        try:
+            _scan(name, fn())
+        except (OSError, ValueError) as e:
+            out[name] = {"error": str(e)}
+    di = paths.read_json(os.path.join(paths.state_dir(), "detail_index.json"),
+                         {"items": {}}) or {"items": {}}
+    _scan("detail_index", list((di.get("items") or {}).values()))
+    runs = []
+    for p in __import__("glob").glob(os.path.join(paths.runs_dir(), "*.json")):
+        v = paths.read_json(p, []) or []
+        if isinstance(v, list):
+            runs.extend(v)
+    _scan("runs", runs)
+    return {"ok": True, "coverage": out}
+
+
 HANDLERS = {
     "wb_get_config": t_get_config,
+    "wb_save_config": t_save_config,
     "wb_list_articles": t_list_articles,
     "wb_get_article": t_get_article,
     "wb_list_themes": t_list_themes,
@@ -487,6 +802,10 @@ HANDLERS = {
     "wb_put_asset": t_put_asset,
     "wb_make_cover": t_make_cover,
     "wb_archive_article": t_archive_article,
+    "wb_backfill_uid": t_backfill_uid,
+    "wb_backfill_identity": t_backfill_identity,
+    "wb_join_coverage": t_join_coverage,
+    "wb_export_sqlite": t_export_sqlite,
 }
 
 
@@ -502,7 +821,8 @@ O = {"type": "object"}
 L = {"type": "array", "items": {"type": "object"}}
 
 TOOLS = [
-    {"name": "wb_get_config", "description": "读取全部配置（appSecret 脱敏）与数据目录", "inputSchema": _schema({})},
+    {"name": "wb_get_config", "description": "读取全部配置（凭据脱敏）、消费契约与数据目录", "inputSchema": _schema({})},
+    {"name": "wb_save_config", "description": "写配置：白名单+派生字段保护+脱敏占位保留；凭据落 secrets.json。config 为待改字段对象", "inputSchema": _schema({"config": O}, ["config"])},
     {"name": "wb_list_articles", "description": "列出文章索引与发布状态", "inputSchema": _schema({"limit": N})},
     {"name": "wb_get_article", "description": "取单篇文章元数据与绝对路径", "inputSchema": _schema({"id": N, "title": S, "includeHtml": B})},
     {"name": "wb_list_themes", "description": "列出全部主题与 token schema", "inputSchema": _schema({})},
@@ -523,11 +843,47 @@ TOOLS = [
     {"name": "wb_record_signals", "description": "登记 WebSearch 得到的外部高互动样本 titlePattern/hookType/engagementLevel（30 天半衰，冷启动主力）", "inputSchema": _schema({"items": L})},
     {"name": "wb_put_asset", "description": "把文中插图/资源写入服务端 data/content/<月>/assets/，SVG 自动转 PNG；默认不覆盖已有文件", "inputSchema": _schema({"path": S, "content": S, "contentBase64": S, "overwrite": B, "width": N, "height": N}, ["path"])},
     {"name": "wb_make_cover", "description": "服务端生成 1536×1024 SVG 技术示意图封面+PNG（主题配色、无水印）；已有封面不覆盖", "inputSchema": _schema({"title": S, "slug": S, "kind": S, "month": S, "theme": S, "subtitle": S, "dryRun": B}, ["title", "slug"])},
-    {"name": "wb_archive_article", "description": "把 html/md 正文写入服务端并登记 index.json（新记录插最前）；本机无需 articles 目录", "inputSchema": _schema({"date": S, "slug": S, "title": S, "subtitle": S, "summary": S, "tags": L, "htmlText": S, "mdText": S, "cover": S, "overwrite": B}, ["date", "slug", "title", "htmlText"])},
+    {"name": "wb_archive_article", "description": "把 html/md 正文写入服务端并登记 index.json，生成稳定主键 article_uid=YYYY-MM-DD-slug。唯一键=同 date+归一 slug：同一篇再次归档原地更新（保留 publish.media_id/quality），不新增；新篇插最前（id=0）。本机无需 articles 目录", "inputSchema": _schema({"date": S, "slug": S, "title": S, "subtitle": S, "summary": S, "tags": L, "htmlText": S, "mdText": S, "cover": S, "overwrite": B}, ["date", "slug", "title", "htmlText"])},
+    {"name": "wb_backfill_uid", "description": "存量回填 article_uid（幂等，只补缺失不覆盖）；dryRun=true 只预演；发现重复 uid 自动回滚不写盘", "inputSchema": _schema({"dryRun": B})},
+    {"name": "wb_backfill_identity", "description": "S2 存量回填：feedback/strategy_log/detail_index/runs 四类一次性补 article_uid 与 write_date/publish_date 分列（幂等、只补空、dryRun 预演）", "inputSchema": _schema({"dryRun": B})},
+    {"name": "wb_join_coverage", "description": "校验跨文件物理 JOIN 覆盖率：四类写入侧各自带 article_uid 的篇数/孤儿数与日期分列完整度（只读）", "inputSchema": _schema({})},
+    {"name": "wb_export_sqlite", "description": "S3 一键导出：从 json/jsonl 全量重建 state/yizhima.db（只读投影，幂等覆盖），返回 13 张表行数与源文件对齐校验；dryRun=true 只统计不写库", "inputSchema": _schema({"dryRun": B})},
 ]
 
 
 # ---------------------------------------------------------------- JSON-RPC
+# 自动导出：写工具成功后同步刷新 SQLite 只读投影，让库始终反映最新源文件。
+# 只列真正改源数据的工具；读工具 / 导出自身不触发，避免无谓重建与递归。
+AUTO_EXPORT_TOOLS = frozenset({
+    "wb_archive_article",     # index.json + content
+    "wb_publish_article",     # index.publish + runs
+    "wb_ingest_feedback",     # feedback.jsonl + detail_index
+    "wb_get_strategy",        # build() 会顺带 ingest 新导出
+    "wb_record_features",     # strategy_log.jsonl
+    "wb_record_signals",      # external_signals.jsonl
+    "wb_write_run",           # state/runs
+    "wb_backfill_uid",        # index.json
+    "wb_backfill_identity",   # feedback/log/detail_index/runs
+})
+
+
+def _auto_export(name):
+    """写后同步 DB；失败只记录日志、不阻断业务结果（DB 是投影，源文件仍是真源）。"""
+    if name not in AUTO_EXPORT_TOOLS:
+        return None
+    try:
+        import export_sqlite
+        t0 = time.time()
+        r = export_sqlite.export()
+        return {"dbSynced": bool(r.get("ok")),
+                "dbSyncMs": int((time.time() - t0) * 1000),
+                "dbSyncRows": r.get("rows") if r.get("ok") else None,
+                "dbSyncError": None if r.get("ok") else str(r.get("error") or "导出失败")}
+    except Exception as e:
+        log(f"[auto-export] {name} 同步失败: {e}")
+        return {"dbSynced": False, "dbSyncError": f"{type(e).__name__}: {e}"}
+
+
 def dispatch(req):
     rid = req.get("id")
     method = req.get("method")
@@ -567,6 +923,13 @@ def dispatch(req):
         try:
             with contextlib.redirect_stdout(sys.stderr):   # core 的 print 不污染协议
                 result = handler(args)
+            # 写工具成功后自动同步 SQLite 投影；只在结果本身 ok 且非 dryRun 时触发，
+            # dryRun 不写源文件、无需重建 DB；读工具/导出自身不触发避免递归。
+            if (isinstance(result, dict) and result.get("ok") is not False
+                    and not result.get("dryRun")):
+                sync = _auto_export(name)
+                if sync:
+                    result = {**result, **sync}
             text = _json(result)
             is_error = False
         except Exception as e:

@@ -55,6 +55,7 @@ paths.bootstrap()      # 把 src/core 加入 sys.path（新旧布局都能 impor
 import publish_wechat   # 复用发布逻辑（含主题渲染）
 import stats_provider   # 本地指标 + 网页端导出快照
 import theme_manager    # 多主题数据层
+import config_contract  # 配置消费契约（单一事实来源，MCP 共用）
 
 UI_PATH = paths.web_file("admin_ui.html")
 MANAGE_PATH = paths.web_file("admin_manage.html")
@@ -66,6 +67,7 @@ DIST_DIR = os.path.join(paths.home(), "web", "dist")
 VUE_INDEX = os.path.join(DIST_DIR, "index.html")
 VUE_MANAGE = os.path.join(DIST_DIR, "manage.html")
 VUE_SETTINGS = os.path.join(DIST_DIR, "settings.html")
+VUE_LOGIN = os.path.join(DIST_DIR, "login.html")
 
 
 def _vue_page(path):
@@ -81,6 +83,9 @@ CONFIG_WRITABLE = {
     "autoPublish", "publishTarget", "author", "appId", "appSecret",
     "wechatAccountId", "themeName",
 }
+
+# 配置消费契约在 src/core/config_contract.py 单一维护，MCP 与管理台共用。
+CONFIG_CONTRACT = config_contract.CONTRACT
 
 
 def _read_json(path, default=None):
@@ -287,6 +292,14 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/settings", "/settings.html"):
             self._send_file(_vue_page(VUE_SETTINGS) or SETTINGS_PATH)
             return
+        if path in ("/login", "/login.html"):
+            # 登录页独立入口：大屏免登录，管理/设置未登录时跳转到此。
+            # 未构建 Vite 时无旧版单文件回退，直接给出明确提示而非 404。
+            if os.path.isfile(VUE_LOGIN):
+                self._send_file(VUE_LOGIN)
+            else:
+                self._send(503, {"error": "登录页尚未构建，请先执行 web 构建"})
+            return
         if path.startswith("/assets/"):
             # Vite hash 产物：文件名带内容哈希，可长缓存；目录穿越防护。
             rel = urllib.parse.unquote(path[len("/assets/"):])
@@ -307,7 +320,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file(fp)
             return
         if path == "/api/config":
-            self._send(200, paths.load_config())
+            # 凭据脱敏：secrets.json 已合并进 load_config，直接返回会泄露 appSecret。
+            # 管理台只需要知道「是否配置」，不需要明文；明文仅限服务端发布器读取。
+            self._send(200, config_contract.mask_secrets(paths.load_config()))
+            return
+        if path == "/api/config/contract":
+            # 配置消费契约（只读）：告诉前端每个配置项由谁消费、改了影响什么。
+            # 这是「假开关」治理的数据源——界面不再假装能改其实没人读的配置。
+            self._send(200, {"ok": True, "contract": CONFIG_CONTRACT})
             return
         if path == "/api/account":
             # 账号身份（解耦层）：当前绑定公众号 appId / __biz 脱敏快照
@@ -356,6 +376,7 @@ class Handler(BaseHTTPRequestHandler):
                 import strategy_engine as _se
                 snap["profile"] = _se.profile_summary()
                 snap["contentDiagnosis"] = _se.content_diagnosis()
+                snap["growthSnapshots"] = _se.growth_snapshot_summary()
             except Exception:
                 snap["profile"] = None
             self._send(200, snap)
@@ -387,7 +408,7 @@ class Handler(BaseHTTPRequestHandler):
                             or st.get("own") != fresh.get("own")):
                         st = {**st, **{k: fresh[k] for k in (
                             "sampleSize", "confidence", "scoreDef", "own", "external",
-                            "coverage", "constraints", "constraintMeta", "insights")},
+                            "channelAttribution", "coverage", "constraints", "constraintMeta", "insights")},
                               "stale": True}
                 counts = {
                     "features": strategy_engine.count_lines("strategy_log.jsonl"),
@@ -526,10 +547,22 @@ class Handler(BaseHTTPRequestHandler):
             incoming = self._read_body()
             cur = paths.load_config()
             for k in CONFIG_WRITABLE:
-                if k in incoming:
-                    cur[k] = incoming[k]
+                if k not in incoming:
+                    continue
+                v = incoming[k]
+                # 脱敏占位值（前端载入的是掩码）不等于真实凭据：保留原值，
+                # 避免「保存设置」把 appSecret 覆盖成一串星号。用户清空=显式清除。
+                if k in ("appId", "appSecret") and isinstance(v, str) and v and set(v[4:]) <= {"*"}:
+                    continue
+                cur[k] = v
+            # themeName 是派生字段：始终以当前启用主题为准，忽略前端传值。
+            _tdoc = theme_manager.load()
+            cur["themeName"] = next(
+                (t.get("name") for t in _tdoc.get("themes", []) if t.get("id") == _tdoc.get("active")),
+                cur.get("themeName", ""))
             cur = paths.save_config(cur)      # 凭据单独落 secrets.json
-            self._send(200, {"ok": True, "config": cur})
+            # 返回脱敏视图，避免写后响应泄露 appSecret。
+            self._send(200, {"ok": True, "config": config_contract.mask_secrets(cur)})
             return
         if parsed.path == "/api/themes":
             incoming = self._read_body()

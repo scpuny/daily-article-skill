@@ -23,6 +23,7 @@ index.json 里的相对路径统一走 resolve()：先 data/content/，再 data/
 """
 import json
 import os
+import threading
 
 __all__ = [
     "home", "src_dir", "core_dir", "web_dir", "mcp_dir",
@@ -142,6 +143,16 @@ def runs_dir():
     return os.path.join(state_dir(), "runs")
 
 
+def db():
+    """S3 结构化导出的 SQLite 投影（只读产物，文件仍是唯一真源）。"""
+    return os.path.join(state_dir(), "yizhima.db")
+
+
+def schema_sql():
+    """S3 表结构 DDL，与 export_sqlite.py 同目录。"""
+    return os.path.join(mcp_dir(), "schema.sql")
+
+
 def web_file(name):
     """管理台 HTML：新布局在 src/web/，旧布局在项目根。"""
     for d in (web_dir(), home()):
@@ -197,12 +208,24 @@ def read_json(path, default=None):
 
 
 def write_json(path, data):
-    """原子写，自动建父目录。"""
+    """原子写，自动建父目录。
+
+    临时文件名带 pid+线程标识：MCP 是 ThreadingHTTPServer，两个并发写同一份
+    JSON（如 runs/<date>.json）若共用固定 .tmp 会互相踩踏导致 os.replace 失败。
+    唯一后缀让并发写各自写各自的临时文件，最后各自原子替换。
+    """
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- 配置/密钥
